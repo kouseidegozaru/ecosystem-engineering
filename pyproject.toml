@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ecosystem-engineering"
+version = "0.1.0"
+description = "A zero-dependency reference implementation of ecosystem engineering: designing, evaluating and evolving multi-agent systems with human approval."
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "MIT" }
+dependencies = []
+keywords = ["multi-agent", "governance", "evaluation", "stigmergy"]
+
+[project.scripts]
+ecosystem-engineering = "ecosystem_engineering.cli:main"
+
+[tool.setuptools]
+packages = ["ecosystem_engineering"]
