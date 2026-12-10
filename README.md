@@ -28,7 +28,24 @@ Standard library only, no LLM or API key required (agent "brains" are pluggable;
 
 エコシステムと呼べる条件（独立判断・間接影響・ルールの変化）は、それぞれ Contract で「断れる」こと、共有状態と痕跡を介した協調、承認付きの進化手順で担保しています（設計書 2.2）。
 
+## テンプレートとして使う
+
+このリポジトリは **Template repository** です。**Use this template → Create a new repository** で、履歴を引き継がずに中身だけをコピーした自分のリポジトリを作れます。
+
+```bash
+gh repo create my-ecosystem --template kouseidegozaru/ecosystem-engineering --public --clone
+```
+
+自分のプロジェクトにする手順とチェックリストは [`docs/template-guide.md`](docs/template-guide.md)、最初に書き換える場所の見本は [`examples/inquiry_reply/`](examples/inquiry_reply/) にあります。
+
 ## 構成
+
+```
+ecosystem_engineering/   中核ライブラリ（下表）
+examples/inquiry_reply/  スターター例：公開APIだけで4体を駆動する単体スクリプト
+tests/                   中核の検証（失敗系を含む）
+docs/                    設計書とテンプレートガイド
+```
 
 `ecosystem_engineering/` 配下。各モジュールの docstring に対応する設計書の章を書いています。
 
@@ -83,7 +100,7 @@ python -m unittest discover -s tests -v
 
 ## 設計書
 
-[`docs/ecosystem-engineering-design.md`](docs/ecosystem-engineering-design.md)
+[`docs/ecosystem-engineering-design.md`](docs/ecosystem-engineering-design.md) ／ テンプレートの使い方は [`docs/template-guide.md`](docs/template-guide.md)
 
 ## ライセンス
 
