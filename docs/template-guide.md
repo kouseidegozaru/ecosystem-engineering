@@ -33,6 +33,7 @@ Python 3.12 以上、標準ライブラリのみ。APIキーも外部サービ�
 
 - [ ] `pyproject.toml` の `name` / `description` を自分のプロジェクトに変える
 - [ ] `README.md` の冒頭を自分のプロジェクトの説明に書き換える（このガイドへの参照は消してよい）
+- [ ] `LICENSE` の著作権者名を変える
 - [ ] `ecosystem_engineering/knowledge.py` の製品知識を自分のデータに差し替える
 - [ ] ゴールデンセット（`ecosystem_engineering/golden.py`）を自分のタスクの正解付き事例に差し替え、`python -m ecosystem_engineering eval` で測れることを確認する
 - [ ] `ecosystem_engineering/brains.py` の頭脳を自分のLLM／ルールに差し替える（インターフェースは維持する）
