@@ -102,6 +102,3 @@ python -m unittest discover -s tests -v
 
 [`docs/ecosystem-engineering-design.md`](docs/ecosystem-engineering-design.md) ／ テンプレートの使い方は [`docs/template-guide.md`](docs/template-guide.md)
 
-## ライセンス
-
-[MIT](LICENSE)
