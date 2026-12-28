@@ -238,10 +238,35 @@ class ProcedureTest(unittest.TestCase):
         value.append("手元で追加")  # 提出後に手元の値を変えても影響しない
         self.assertEqual(p.new_value, ["承認された内容"])
         p.new_value.append("すり替え")
+        mgr.apply(p.id)
+        self.assertEqual(mgr.registry.current("investigator.prompt"), ["承認された内容"])
+        self.assertEqual(p.new_value, ["承認された内容"])  # 記録も適用した値と一致する
+
+    def test_baseline_changed_outside_a_rollback_frees_the_target(self):
+        mgr, _, _ = make()
+        p = prompt_proposal(mgr)
+        mgr.run_experiment(p.id, GOOD)
+        mgr.evaluate(p.id)
+        mgr.approve(p.id, "human:designer")
+        mgr.registry._set("investigator.prompt", "別経路の変更")
         with self.assertRaises(InvalidTransition):
             mgr.apply(p.id)
         self.assertEqual(p.state, ProposalState.REJECTED)  # 承認済みのまま残って対象を塞がない
-        self.assertEqual(mgr.registry.current("investigator.prompt"), "2.3.1")
+
+    def test_values_without_equality_can_be_applied(self):
+        class Policy:
+            level = 3
+
+        mgr, _, _ = make()
+        self._apply(mgr, Policy())
+        self.assertEqual(mgr.registry.current("investigator.prompt").level, 3)
+
+    def test_rejecting_an_applied_proposal_leaves_no_trace(self):
+        mgr, _, _ = make()
+        p = self._apply(mgr, "2.4.0")
+        with self.assertRaises(InvalidTransition):
+            mgr.reject(p.id, "human:designer", "遅い却下")
+        self.assertEqual((p.state, p.rejection_reason), (ProposalState.APPLIED, ""))
 
     def test_experiment_cannot_rewrite_the_proposal(self):
         mgr, _, _ = make()

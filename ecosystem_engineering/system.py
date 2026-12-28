@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from difflib import SequenceMatcher
 from typing import Any, Callable, Mapping, Sequence
 
 from .adapters import MockMailer
@@ -26,7 +27,7 @@ from .evolution import DEFAULT_RULES, ConfigRegistry, EvolutionManager
 from .governance import (
     ApprovalGate, ApprovalRequest, ApprovalStatus, AuditLog, ExternalActionGate, PermissionChecker, StopController,
 )
-from .knowledge import ATTRIBUTE_KEYWORDS, SourceReader
+from .knowledge import SourceReader
 from .memory import MemoryStore
 from .messages import Command, Event, Message
 from .orchestration import (
@@ -40,6 +41,7 @@ ORCH_REF = f"{ORCH}@1.0.0"
 APPROVAL_SERVICE = "governance.approval_gate"
 SEND_SERVICE = "governance.send_gate"
 DESIGNER = "human:designer"
+REWORDED = 0.5  # 引用文との似かよりがこれ以上なら書き換えとみなす（値だけの変更は0.5〜0.75、書き直しは0.5未満）
 
 
 def unverified_edit(edit: str, claims: Sequence[Mapping[str, Any]]) -> str | None:
@@ -49,27 +51,35 @@ def unverified_edit(edit: str, claims: Sequence[Mapping[str, Any]]) -> str | Non
     「2年→4年」のように本文の別の箇所にある数字への書き換えを見逃す。全角・丸数字などの表記の揺れは
     NFKC でそろえてから比べる。
 
-    機械的に見つけられるのは、出典・数値・引用文を外した項目への言及まで。数字を使わない新しい主張
-    （「防水対応です」等）や、引用文を残したまま打ち消す文は判定できず、編集した人間の確認に頼る。
+    外した引用文は、それに似た文（値だけ変えた文など）が残っていれば書き換えとみなす。「保証については
+    別途ご連絡します」のような書き直しは通す。似かよりで判断するため、大きく言い換えた文、数字を使わない
+    新しい主張、引用文を残したままの打ち消しは見つけられず、編集した人間の確認に頼る。
     """
     def norm(text: str) -> str:
         return unicodedata.normalize("NFKC", text)
 
+    products = [norm(c["product"]) for c in claims if c.get("product")]
+
+    def bare(text: str) -> str:  # 製品名に含まれる数字は事実の主張ではない。似かよりも水増しするので外す
+        for name in products:
+            text = text.replace(name, "")
+        return text.strip(" -・。\n")
+
     residual = norm(edit)
     removed = [c for c in claims if norm(c["quote"]) not in residual]
     for c in sorted(claims, key=lambda c: -len(c["quote"])):
-        quote = norm(c["quote"])
-        residual = residual.replace(norm(f"{c['quote']}（出典: {c['source_id']}）"), "").replace(quote, "")
+        residual = residual.replace(norm(f"{c['quote']}（出典: {c['source_id']}）"), "").replace(norm(c["quote"]), "")
+    ids = "|".join(sorted({re.escape(norm(c["source_id"])) for c in claims if c not in removed}))
+    if ids:  # 使った出典だけを1行にまとめた記載は、新しい主張ではない
+        residual = re.sub(rf"(?m)^[ -]*\(?出典: ?(?:{ids})(?:[,、] ?(?:{ids}))*\)?[ 。]*$", "", residual)
     if "出典" in residual:
         return "出典の付いた記述が、検証済みの引用文と一致しない"
-    for name in {c["product"] for c in claims if c.get("product")}:  # 製品名に含まれる数字は事実の主張ではない
-        residual = residual.replace(norm(name), "")
-    if re.search(r"\d", residual):
+    if re.search(r"\d", bare(residual)):
         return "検証済みの事実にない数値が含まれる"
-    for c in removed:  # 引用文を外した項目に触れている＝検証していない内容に書き換えた疑い
-        for word in ATTRIBUTE_KEYWORDS.get(c.get("attribute", ""), ()):
-            if norm(word).lower() in residual.lower():
-                return f"引用文を外した項目（{word}）についての記述が残っている"
+    for c in removed:
+        for sentence in re.split(r"[。\n]", residual):
+            if SequenceMatcher(None, bare(norm(c["quote"])), bare(sentence), autojunk=False).ratio() >= REWORDED:
+                return f"検証済みの引用文「{c['quote']}」が書き換えられている"
     return None
 
 
@@ -199,22 +209,32 @@ class EcosystemSystem:
     # 観測（State更新・監督者・終端の記録）
     # ------------------------------------------------------------------
     def _on_deliver(self, msg: Message, target: str | None) -> None:
-        self._open.add(msg.task_id)
+        before = self.tasks.get(msg.task_id).get("status")
         self.tasks.observe(msg)
         self.supervisor.observe(msg.envelope())
         rec = self.tasks.get(msg.task_id)
-        if rec.get("status") in TERMINAL_STATUSES and msg.task_id not in self._finished:
-            self._finished.add(msg.task_id)
-            self.supervisor.record_task_outcome(True)
+        if rec.get("status") != before:  # 問い合わせのタスクだけが状態を持つ。観測用のイベントは対象外
+            self._open.add(msg.task_id)
+            self._failures.pop(msg.task_id, None)  # 先へ進んだので、それまでの失敗は止まった理由ではない
+        if rec.get("status") in TERMINAL_STATUSES:
+            self._record_once(msg.task_id, True)
         for fn in self.listeners:
             fn(msg, target)
 
     def _on_undeliverable(self, msg: Message, reason: str, dead_letter: bool) -> None:
         """失敗を控えておく。1件の失敗でタスクが終わったとは限らない（横から来た要求が拒否されただけの
         こともある）ので、状態はここでは変えず、処理が出尽くした時点で _settle_stalled が確定する。"""
-        self._open.add(msg.task_id)
-        if msg.intent != "memory_write":  # 記憶の失敗は、タスク本体の結果を変えない（14.3 ステップ10）
-            self._failures[msg.task_id] = (reason, msg.message_id, dead_letter)
+        self._failures[msg.task_id] = (reason, msg.message_id, dead_letter)
+        if msg.task_id in self.questions:
+            self._open.add(msg.task_id)  # 人間待ちで確定した後の再送が失敗した場合も、結果を見直す
+        if dead_letter:
+            self._finished.add(msg.task_id)  # 監督者がブレーカーへ失敗として計上済み。二重に数えない
+
+    def _record_once(self, task_id: str, success: bool) -> None:
+        """タスクの成否をブレーカーへ1回だけ報告する。報告が漏れると半開の試行が終わらず、受付が再開しない。"""
+        if task_id not in self._finished:
+            self._finished.add(task_id)
+            self.supervisor.record_task_outcome(success)
 
     def _settle_stalled(self) -> None:
         """キューが空なのに終わっていないタスクを確定する（止まったまま放置しない）。
@@ -225,19 +245,21 @@ class EcosystemSystem:
         waiting = {r.task_id for r in self.approvals.pending()}
         for task in sorted(self._open):
             status = self.tasks.get(task).get("status")
-            if status in TERMINAL_STATUSES | {"sent"}:
+            req = self.approval_for(task)
+            sent = bool(req and req.consumed)  # 応答が遅れて失敗扱いになっても、送信できた事実は承認の消費に残る
+            if status in TERMINAL_STATUSES | {"sent"} and not (sent and status == "needs_human"):
                 self._open.discard(task)
+                self._record_once(task, True)
                 continue
             if task in waiting:
                 continue
             reason, evidence, dead_letter = self._failures.get(task, ("", "", False))
-            req = self.approval_for(task)
-            if req and req.consumed:
+            if sent:
                 outcome = "sent"
             elif req and req.status in (ApprovalStatus.REJECTED, ApprovalStatus.EXPIRED):
                 outcome = f"closed_{req.status.value}"
-            elif not reason and self.stop.is_halted(task):
-                continue  # 停止中。解除されたら次の run() で確定する
+            elif self.stop.is_halted(task) and not dead_letter:
+                continue  # 人間が停止中。解除されたら次の run() で確定する（ループ検知の停止はデッドレター側）
             else:
                 outcome = "needs_human"
                 if not reason:
@@ -248,12 +270,7 @@ class EcosystemSystem:
                 reason, evidence = req.decision_note or outcome, req.approval_id
             self.tasks.settle(task, outcome, reason or "続きの処理がないまま止まった", evidence or f"task:{task}")
             self._open.discard(task)
-            if task not in self._finished:
-                self._finished.add(task)
-                if outcome != "needs_human":
-                    self.supervisor.record_task_outcome(True)
-                elif not dead_letter:  # デッドレターは監督者が失敗として計上済み
-                    self.supervisor.record_task_outcome(False)
+            self._record_once(task, outcome != "needs_human")
 
     def _suspend(self, agent_id: str) -> None:
         agent = self.agents.get(agent_id)

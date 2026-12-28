@@ -401,7 +401,7 @@ TASK_STATUS_BY_INTENT = {
     "task_needs_human": "needs_human",
 }
 TERMINAL_STATUSES = frozenset({"completed", "closed_rejected", "closed_expired", "needs_human"})
-AFTER_NEEDS_HUMAN = frozenset({"awaiting_approval", "sent", "closed_rejected", "closed_expired"})
+AFTER_NEEDS_HUMAN = frozenset({"awaiting_approval", "sent"})
 _MERGE_KEYS = ("verification_id", "fact_ids", "draft_ref", "approval_id")
 
 
@@ -432,10 +432,12 @@ class TaskStateManager:
 
     @staticmethod
     def _may_move(cur: str | None, to: str) -> bool:
-        if cur == "needs_human":  # 人間の判断待ちの後に起きた事実（承認依頼・送信・却下・期限切れ）は記録する
+        if cur == "needs_human":  # 人間の判断待ちの後でも、承認依頼と送信は実際に起きた事実なので記録する
             return to in AFTER_NEEDS_HUMAN
         if cur == "awaiting_approval" and to == "needs_human":
             return False  # 既に人間の判断待ち。別の要求が拒否されても、生きている承認依頼を隠さない
+        if cur == "sent":
+            return to == "completed"  # 送信は取り消せない事実。後から来た拒否で「未送信」に見せない
         return cur not in TERMINAL_STATUSES
 
     def observe(self, msg: Message) -> None:

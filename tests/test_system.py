@@ -5,8 +5,8 @@ import unittest
 from ecosystem_engineering.agent import Lifecycle
 from ecosystem_engineering.brains import RuleBasedBrain
 from ecosystem_engineering.errors import (
-    CircuitOpen, EditNeedsReverification, InvalidTransition, OwnershipViolation, PermissionDenied, RoutingError,
-    TaskHalted, TransientError,
+    CircuitOpen, EditNeedsReverification, InvalidTransition, MemoryRejected, OwnershipViolation, PermissionDenied,
+    RoutingError, TaskHalted, TransientError,
 )
 from ecosystem_engineering.governance import ApprovalStatus
 from ecosystem_engineering.memory import Layer, MemStatus
@@ -113,6 +113,25 @@ class HappyPathTest(unittest.TestCase):
         edit("ご不明な点", "防水対応です（出典：src-x-spec）。ご不明な点")
         edit("ご不明な点", "防水対応です(出典: src-x-spec)。ご不明な点")
         edit("ご不明な点", "⑩年使えます。ご不明な点")
+
+    def test_ordinary_reviewer_edits_are_accepted(self):
+        q = "AquaPure Xの対応OSと保証期間を教えてください。"
+        note, os_line = "（出典: src-x-spec）", "- AquaPure Xの対応OSはLinuxとWindowsです。（出典: src-x-spec）"
+        warranty = "- AquaPure Xの保証期間は2年です。（出典: src-x-spec）"
+        for label, edit in (
+            ("不確かな行を外して別途連絡", lambda b: b.replace(warranty, "保証については担当から改めてご連絡します。")),
+            ("免責", lambda b: b.replace(warranty, "動作を保証するものではありません。")),
+            ("項目名を含むURL", lambda b: b.replace(os_line, "https://example.com/post")),
+            ("出典を1行にまとめる", lambda b: b.replace(note, "") + "\n（出典: src-x-spec）"),
+        ):
+            with self.subTest(label):
+                s, t = run_to_approval(q)
+                req = s.approval_for(t)
+                edited = edit(req.content)
+                self.assertNotEqual(edited, req.content)
+                s.approve(req.approval_id, edit=edited)
+                s.run()
+                self.assertEqual(s.task(t)["status"], "completed")
 
     def test_edit_may_reword_around_facts_or_drop_a_line(self):
         s, t = run_to_approval("SolarTab S2の対応OSと保証期間を知りたいです。")
@@ -357,6 +376,69 @@ class NoStuckTaskTest(unittest.TestCase):
                         self.assertEqual(s.task(t)["status"], final)
                         self.assertEqual(len(s.sent_mails()), int(decision == "approve"))
 
+    def test_events_that_are_not_inquiries_are_only_observed(self):
+        s = EcosystemSystem()
+        for i in range(6):
+            s.bus.publish(s._orch_event(f"ops-{i}", "metrics_tick", "自前の観測", ("x",)))
+        s.run()
+        self.assertEqual((s.supervisor.escalations, s.state.regions("tasks.")), ([], []))
+        s.submit_inquiry(Q)  # 失敗として数えられて新規受付が止まることもない
+
+    def test_a_late_rejection_does_not_hide_that_mail_was_sent(self):
+        s, t = run_to_approval()
+        s.memory_agent.transition(Lifecycle.SUSPENDED, "governance")
+        s.approve(s.approval_for(t).approval_id)
+        s.run()
+        cmd = s.orch_command(t, "send_email", "send_gate", "承認なし", ("x",), f"{t}:late", {"body": "x"})
+        s.bus.publish(dataclasses.replace(cmd, sender="reception-01@1"))
+        s.run()
+        self.assertEqual((s.task(t)["status"], len(s.sent_mails())), ("sent", 1))
+
+    def test_an_old_side_failure_does_not_settle_a_halted_task(self):
+        s = EcosystemSystem()
+        t = s.submit_inquiry(Q)
+        side = s.orch_command(t, "verify", "verifier", "横からの要求", ("x",), f"{t}:side", {"finding_ref": "findings.none"})
+
+        def listen(msg, _target):
+            if msg.intent == "investigate":
+                s.bus.publish(side)
+            if msg.intent == "verify":
+                s.stop.halt_task(t, "点検", by="human:ops")
+
+        s.add_listener(listen)
+        s.run()
+        self.assertEqual(s.task(t)["status"], "verifying")  # 停止中は待つ
+        s.stop.resume(t, "human:ops")
+        s.run()
+        self.assertEqual(s.task(t)["status"], "needs_human")
+        self.assertNotIn("拒否", s.task(t)["reason"])  # 無関係な失敗を理由にしない
+
+    def test_probe_ends_even_if_only_the_memory_step_is_rejected(self):
+        s = EcosystemSystem()
+        s.breaker._open("失敗率")
+        s.clock.advance(400)
+        t = s.submit_inquiry(Q)
+        s.run()
+
+        def reject(_msg):
+            raise MemoryRejected("検証IDなし")
+
+        s.bus.register("memory-01", reject)
+        s.approve(s.approval_for(t).approval_id)
+        s.run()
+        self.assertEqual((s.task(t)["status"], s.breaker.state), ("sent", "closed"))
+
+    def test_probe_decided_while_halted_reports_success(self):
+        s = EcosystemSystem()
+        s.breaker._open("失敗率")
+        s.clock.advance(400)
+        t = s.submit_inquiry(Q)
+        s.run()
+        s.stop.halt_task(t, "点検", by="human:ops")
+        s.reject(s.approval_for(t).approval_id, reason="不要")
+        s.run()
+        self.assertEqual((s.task(t)["status"], s.breaker.state), ("closed_rejected", "closed"))
+
     def test_halted_task_cannot_consume_an_approval(self):
         s, t = run_to_approval()
         ap = s.approval_for(t).approval_id
@@ -405,6 +487,26 @@ class NoStuckTaskTest(unittest.TestCase):
         s.run()
         self.assertEqual((len(s.sent_mails()), s.task(t)["status"]), (1, "sent"))
 
+    def test_resend_that_succeeds_but_times_out_is_reported_as_sent(self):
+        s, t = run_to_approval()
+        send, mode = s.gate._executors["send_email"], ["down"]
+
+        def flaky(**kw):
+            if mode[0] == "down":
+                raise TransientError("メールサーバー停止")
+            result = send(**kw)
+            s.clock.advance(700)
+            return result
+
+        s.gate._executors["send_email"] = flaky
+        s.approve(s.approval_for(t).approval_id)
+        s.run()
+        self.assertEqual(s.task(t)["status"], "needs_human")
+        mode[0] = "slow"
+        s.bus.publish(s.bus.dead_letters[0].message)
+        s.run()
+        self.assertEqual((s.task(t)["status"], len(s.sent_mails())), ("sent", 1))
+
     def test_failed_probe_reopens_the_breaker_instead_of_blocking_forever(self):
         s = EcosystemSystem()
         s.breaker._open("失敗率")
@@ -421,6 +523,12 @@ class NoStuckTaskTest(unittest.TestCase):
         t2 = s.submit_inquiry("AquaPure Xの対応OSを教えて")  # 冷却後に次の1件を試せる
         s.run()
         self.assertEqual(s.task(t2)["status"], "awaiting_approval")
+
+    def test_task_stopped_by_loop_detection_goes_to_a_human_at_once(self):
+        s, t = run_to_approval(max_hops=3)
+        self.assertTrue(s.stop.is_halted(t))  # 人間の停止と違い、解除を待たずに確定する
+        self.assertEqual(s.task(t)["status"], "needs_human")
+        self.assertIn("loop_detected", s.task(t)["reason"])
 
     def test_dead_letter_counts_as_one_failure(self):
         s, _ = run_to_approval(research_failures=99)

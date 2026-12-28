@@ -103,8 +103,11 @@ class RequestStatus(str, Enum):
     REJECTED = "rejected"
 
 
-@dataclass
+@dataclass(frozen=True)
 class WriteRequest:
+    """書込み要求。審査の後に対象や中身を差し替えられないよう、渡した側からは変更できない。
+    状態（status / reason）を更新するのは SharedState だけ。"""
+
     request_id: str
     requester: str
     region: str
@@ -120,6 +123,10 @@ class WriteRequest:
     def change(self) -> Any:
         """変更内容の複製。審査の後に中身を差し替えても、書き込まれる値は変わらない。"""
         return deepcopy(self._change)
+
+    def _decide(self, status: RequestStatus, reason: str = "") -> None:
+        object.__setattr__(self, "status", status)
+        object.__setattr__(self, "reason", reason)
 
 
 class SharedState:
@@ -291,12 +298,12 @@ class SharedState:
         if not accept:
             problems.append(reason or "所有者が拒否")
         if problems:
-            req.status, req.reason = RequestStatus.REJECTED, "; ".join(problems)
+            req._decide(RequestStatus.REJECTED, "; ".join(problems))
             self._audit.append(
                 actor=owner, action="write_rejected", result="rejected", task_id=req.task_id,
                 inputs_ref=[req.region, request_id], decision_rationale=req.reason,
             )
             return req
         self._apply(owner, req.region, req.change, req.expected_version, req.rationale, req.evidence, req.task_id)
-        req.status = RequestStatus.ACCEPTED
+        req._decide(RequestStatus.ACCEPTED)
         return req

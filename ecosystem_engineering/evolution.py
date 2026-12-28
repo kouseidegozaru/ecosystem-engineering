@@ -192,9 +192,14 @@ class ConfigRegistry:
 
     def __init__(self, initial: Mapping[str, Any] | None = None) -> None:
         self._versions: dict[str, list[Any]] = {k: [deepcopy(v)] for k, v in (initial or {}).items()}
+        self._revisions: dict[str, int] = {}
 
     def current(self, key: str) -> Any:
         return deepcopy(self._versions[key][-1])
+
+    def revision(self, key: str) -> int:
+        """適用・ロールバックのたびに進む番号。値の比較に頼らず「変わったか」を判定する。"""
+        return self._revisions.get(key, 0)
 
     def snapshot(self) -> dict[str, Any]:
         """現行値の複製。実験用に隔離したレジストリを作るときに使う。"""
@@ -205,6 +210,7 @@ class ConfigRegistry:
 
     def _set(self, key: str, value: Any) -> int:
         self._versions.setdefault(key, []).append(deepcopy(value))
+        self._revisions[key] = self.revision(key) + 1
         return len(self._versions[key]) - 1
 
     def _revert_before(self, key: str, index: int) -> None:
@@ -212,6 +218,7 @@ class ConfigRegistry:
         if not 1 <= index < len(self._versions.get(key, [])):
             raise InvalidTransition("戻せる前の版がない")
         del self._versions[key][index:]
+        self._revisions[key] = self.revision(key) + 1
 
 
 class EvolutionManager:
@@ -223,7 +230,7 @@ class EvolutionManager:
         self.proposals: dict[str, EvolutionProposal] = {}
         self.notifications: list[str] = []  # 人間への通知（不変領域への提案など）
         self._applied_at: list[float] = []
-        self._tested: dict[str, tuple[Any, Any]] = {}  # 提案ID → 実験した（現行値, 候補値）
+        self._tested: dict[str, tuple[int, Any]] = {}  # 提案ID → 実験した（現行の改訂番号, 候補値）
 
     # --- 提案 ---------------------------------------------------------------
     def submit(self, *, proposer: str, target: Target, hypothesis: str, metric: str, expected_delta: float,
@@ -264,8 +271,8 @@ class EvolutionManager:
         self._log(p, note, by)
 
     def _reject(self, p: EvolutionProposal, reason: str, by: str) -> None:
-        p.rejection_reason = reason
         self._move(p, ProposalState.REJECTED, reason, by)
+        p.rejection_reason = reason
 
     # --- 小規模実験 → 評価 --------------------------------------------------------------
     def run_experiment(self, proposal_id: str, experiment: Callable[[EvolutionProposal], ExperimentReport]) -> EvolutionProposal:
@@ -275,7 +282,7 @@ class EvolutionManager:
         active = [q for q in self.proposals.values() if q.state in _IN_PROGRESS]
         if len(active) >= MAX_PARALLEL_EXPERIMENTS or any(q.target.id == p.target.id for q in active):
             raise InvalidTransition("同時に進行できる実験の上限（系全体3つ・同一領域1つ）")
-        tested = (self.registry.current(p.target.id), deepcopy(p.new_value))
+        tested = (self.registry.revision(p.target.id), deepcopy(p.new_value))
         p.report = experiment(deepcopy(p))  # 実験側から提案（指標・候補値）を書き換えさせない
         self._tested[p.id] = tested
         self._move(p, ProposalState.EXPERIMENTED, f"実験完了 Δ={p.report.delta:+.3f}", "evaluation_platform")
@@ -330,16 +337,18 @@ class EvolutionManager:
             self._audit.append(actor="governance.deploy", action="evolution.apply", result="denied",
                                inputs_ref=[p.id], decision_rationale=f"承認なし（状態: {p.state.value}）")
             raise ApprovalRequired(f"{p.id} は承認されていないため適用できない（状態: {p.state.value}）")
-        if (self.registry.current(p.target.id), p.new_value) != self._tested[p.id]:
+        revision, tested_value = self._tested[p.id]
+        if self.registry.revision(p.target.id) != revision:
             # 却下まで進める。承認済みのまま残すと「進行中」に数えられ、同じ対象の進化が止まってしまう
-            reason = f"{p.target.id} の現行値または候補値が実験時から変わっている。新しい提案で比較し直すこと"
+            reason = f"{p.target.id} の現行版が実験時から変わっている。新しい提案で比較し直すこと"
             self._reject(p, reason, by="governance.deploy")
             raise InvalidTransition(f"{p.id}: {reason}")
         now = self._clock.now()
         self._applied_at = [t for t in self._applied_at if now - t < 7 * DAY]
         if len(self._applied_at) >= MAX_APPLIES_PER_WEEK:
             raise InvalidTransition("週あたりの全体適用は2件まで")
-        p.applied_index = self.registry._set(p.target.id, p.new_value)  # noqa: SLF001
+        p.new_value = tested_value  # 適用するのは実験・承認した値。後から p を書き換えても反映しない
+        p.applied_index = self.registry._set(p.target.id, tested_value)  # noqa: SLF001
         self._applied_at.append(now)
         self._move(p, ProposalState.APPLIED, f"{p.target.id} を適用（前の版を保持）", "governance.deploy")
         return p

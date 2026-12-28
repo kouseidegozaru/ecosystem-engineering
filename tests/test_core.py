@@ -131,6 +131,8 @@ class OwnershipTest(unittest.TestCase):
         value["v"] = 2
         req.change["v"] = 3
         self.state.pending_requests()[0].change["v"] = 4
+        with self.assertRaises(AttributeError):
+            req.region = "facts.f-other"
         self.state.process_request(req.request_id, "verification-01")
         self.assertEqual(self.state.get("facts.f-9"), {"v": 1})
 
