@@ -1,11 +1,12 @@
 """最小構成の統合テスト（設計書14）：4体のタスク全体と、失敗系。"""
+import dataclasses
 import unittest
 
 from ecosystem_engineering.agent import Lifecycle
 from ecosystem_engineering.brains import RuleBasedBrain
 from ecosystem_engineering.errors import (
     CircuitOpen, EditNeedsReverification, InvalidTransition, OwnershipViolation, PermissionDenied, RoutingError,
-    TransientError,
+    TaskHalted, TransientError,
 )
 from ecosystem_engineering.governance import ApprovalStatus
 from ecosystem_engineering.memory import Layer, MemStatus
@@ -106,6 +107,12 @@ class HappyPathTest(unittest.TestCase):
         edit("最新版は4.2", "最新版は2.4")  # 数字の入れ替え
         edit("LinuxとWindows", "LinuxとmacOS")  # 数字を含まない事実
         edit("出典: src-x-spec", "出典: src-x-faq-old")  # 出典のすり替え
+        # 出典ごと外して書き換える／表記の揺れですり抜ける
+        edit("LinuxとWindowsです。（出典: src-x-spec）", "LinuxとmacOSです。")
+        edit("保証期間は2年です。（出典: src-x-spec）", "保証期間は二年ではなく永久です。")
+        edit("ご不明な点", "防水対応です（出典：src-x-spec）。ご不明な点")
+        edit("ご不明な点", "防水対応です(出典: src-x-spec)。ご不明な点")
+        edit("ご不明な点", "⑩年使えます。ご不明な点")
 
     def test_edit_may_reword_around_facts_or_drop_a_line(self):
         s, t = run_to_approval("SolarTab S2の対応OSと保証期間を知りたいです。")
@@ -327,6 +334,120 @@ class NoStuckTaskTest(unittest.TestCase):
         s.approve(s.approval_for(t).approval_id)
         s.run()
         self.assertEqual(s.task(t)["status"], "completed")
+
+    def test_rejection_from_the_side_never_disturbs_a_running_task(self):
+        """進行中・承認待ちのどちらで横から拒否が来ても、送信者が誰でも、本来の流れと人間の判断が反映される。"""
+        def side(s, t, sender):
+            cmd = s.orch_command(t, "send_email", "send_gate", "承認なし", ("x",), f"{t}:side", {"body": "x"})
+            s.bus.publish(dataclasses.replace(cmd, sender=sender))
+
+        for sender in ("orchestration.state@1", "research-01@1", "reception-01@1"):
+            for when in ("investigate", "request_approval"):
+                for decision, final in (("approve", "completed"), ("reject", "closed_rejected")):
+                    with self.subTest(sender=sender, when=when, decision=decision):
+                        s = EcosystemSystem()
+                        t = s.submit_inquiry(Q)
+                        s.add_listener(lambda m, _t: side(s, t, sender) if m.intent == when else None)
+                        s.run()
+                        self.assertEqual(s.task(t)["status"], "awaiting_approval")
+                        self.assertNotIn("reason", s.task(t))
+                        self.assertTrue(s.supervisor.escalations)
+                        getattr(s, decision)(s.approval_for(t).approval_id)
+                        s.run()
+                        self.assertEqual(s.task(t)["status"], final)
+                        self.assertEqual(len(s.sent_mails()), int(decision == "approve"))
+
+    def test_halted_task_cannot_consume_an_approval(self):
+        s, t = run_to_approval()
+        ap = s.approval_for(t).approval_id
+        s.stop.halt_task(t, "調査のため", by="human:ops")
+        with self.assertRaises(TaskHalted):
+            s.approve(ap)
+        s.run()
+        self.assertEqual((s.approval_for(t).status, s.sent_mails()), (ApprovalStatus.PENDING, []))
+        s.stop.resume(t, "human:ops")
+        s.approve(ap)
+        s.run()
+        self.assertEqual(s.task(t)["status"], "completed")
+
+    def test_decisions_made_while_halted_are_reflected(self):
+        for decide, final in ((lambda s, ap: s.reject(ap, reason="不要"), "closed_rejected"),
+                              (lambda s, ap: (s.clock.advance(5 * 3600), s.expire_approvals()), "closed_expired")):
+            s, t = run_to_approval()
+            s.stop.halt_all("点検", by="human:ops")
+            decide(s, s.approval_for(t).approval_id)
+            s.run()
+            self.assertEqual(s.task(t)["status"], final)
+
+    def test_task_cut_off_by_a_halt_is_escalated_after_resume(self):
+        s = EcosystemSystem()
+        t = s.submit_inquiry(Q)
+        s.add_listener(lambda m, _t: s.stop.halt_all("緊急停止", by="human:ops") if m.intent == "investigate" else None)
+        s.run()
+        self.assertEqual((s.task(t)["status"], s.supervisor.escalations), ("investigating", []))  # 停止中は待つ
+        s.stop.resume(None, "human:ops")
+        s.run()
+        self.assertEqual((s.task(t)["status"], len(s.supervisor.escalations)), ("needs_human", 1))
+        s.run()
+        self.assertEqual(len(s.supervisor.escalations), 1)  # 繰り返し起票しない
+
+    def test_mail_already_sent_is_never_reported_as_unsent(self):
+        s, t = run_to_approval()
+        send = s.gate._executors["send_email"]
+
+        def slow(**kw):
+            result = send(**kw)
+            s.clock.advance(700)  # 送信はできたが応答が遅く、再試行が期限切れになる
+            return result
+
+        s.gate._executors["send_email"] = slow
+        s.approve(s.approval_for(t).approval_id)
+        s.run()
+        self.assertEqual((len(s.sent_mails()), s.task(t)["status"]), (1, "sent"))
+
+    def test_failed_probe_reopens_the_breaker_instead_of_blocking_forever(self):
+        s = EcosystemSystem()
+        s.breaker._open("失敗率")
+        s.clock.advance(400)
+        t = s.submit_inquiry("AquaPure Xの最新版を教えて")  # 半開：試しに1件だけ通る
+        s.run()
+        region = "facts.f-aquapure-x-version"
+        s.state.write("verification-01", region, {**s.state.get(region), "valid_until": s.clock.now() + 1})
+        s.clock.advance(60)
+        s.approve(s.approval_for(t).approval_id)
+        s.run()
+        self.assertEqual((s.task(t)["status"], s.breaker.state), ("needs_human", "open"))
+        s.clock.advance(400)
+        t2 = s.submit_inquiry("AquaPure Xの対応OSを教えて")  # 冷却後に次の1件を試せる
+        s.run()
+        self.assertEqual(s.task(t2)["status"], "awaiting_approval")
+
+    def test_dead_letter_counts_as_one_failure(self):
+        s, _ = run_to_approval(research_failures=99)
+        self.assertEqual(s.breaker._results, [False])
+
+    def test_a_task_that_recovers_and_then_fails_is_counted_once(self):
+        s = EcosystemSystem()
+        t = s.submit_inquiry(Q)
+        side = dataclasses.replace(s.orch_command(t, "verify", "verifier", "横からの要求", ("x",), f"{t}:side",
+                                                  {"finding_ref": "findings.none"}), sender="reception-01@1")
+        s.add_listener(lambda m, _t: s.bus.publish(side) if m.intent == "investigate" else None)
+        s.run()  # いったん needs_human になった後、本来の流れで承認待ちまで進む
+        self.assertEqual((s.task(t)["status"], len(s.breaker._results)), ("awaiting_approval", 1))
+        region = "facts.f-aquapure-x-version"
+        s.state.write("verification-01", region, {**s.state.get(region), "valid_until": s.clock.now() + 1})
+        s.clock.advance(60)
+        s.approve(s.approval_for(t).approval_id)
+        s.run()
+        self.assertEqual((s.task(t)["status"], len(s.breaker._results)), ("needs_human", 1))
+
+    def test_metrics_of_a_task_that_failed_on_arrival(self):
+        s = EcosystemSystem()
+        s.reception.transition(Lifecycle.SUSPENDED, "governance")
+        t = s.submit_inquiry(Q)
+        s.run()
+        self.assertEqual(s.task(t)["status"], "needs_human")
+        self.assertEqual(s.task_metrics(t)["processing_sec"], 0)
 
     def test_memory_failure_does_not_rewrite_the_fact_that_mail_was_sent(self):
         s, t = run_to_approval()

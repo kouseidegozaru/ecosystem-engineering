@@ -35,6 +35,8 @@ class AuditTest(unittest.TestCase):
             self.audit.append(actor="a", action=f"act{i}")
         del self.audit._entries[-1]  # 残りの連鎖は正しいままなので、控えとの照合でしか分からない
         self.assertFalse(self.audit.verify())
+        self.audit.append(actor="a", action="次の記録")  # 稼働が続いて追記されても、欠落は消えない
+        self.assertFalse(self.audit.verify())
 
     def test_external_anchor_detects_a_fully_rewritten_log(self):
         self.audit.append(actor="a", action="real")

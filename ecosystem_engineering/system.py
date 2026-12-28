@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from typing import Any, Callable, Mapping, Sequence
 
 from .adapters import MockMailer
@@ -20,12 +21,12 @@ from .agents import (
 from .bus import MessageBus
 from .brains import FlakyBrain, RuleBasedBrain
 from .environment import SharedState
-from .errors import EditNeedsReverification, StaleObservation
+from .errors import EditNeedsReverification, StaleObservation, TaskHalted
 from .evolution import DEFAULT_RULES, ConfigRegistry, EvolutionManager
 from .governance import (
     ApprovalGate, ApprovalRequest, ApprovalStatus, AuditLog, ExternalActionGate, PermissionChecker, StopController,
 )
-from .knowledge import SourceReader
+from .knowledge import ATTRIBUTE_KEYWORDS, SourceReader
 from .memory import MemoryStore
 from .messages import Command, Event, Message
 from .orchestration import (
@@ -39,25 +40,36 @@ ORCH_REF = f"{ORCH}@1.0.0"
 APPROVAL_SERVICE = "governance.approval_gate"
 SEND_SERVICE = "governance.send_gate"
 DESIGNER = "human:designer"
-_CITED = re.compile(r"（出典: [^）]*）")
 
 
 def unverified_edit(edit: str, claims: Sequence[Mapping[str, Any]]) -> str | None:
     """人間の編集が検証済みの事実から外れていれば、その理由を返す（14.3 ステップ9b）。
 
     検証済みの引用文をそのまま取り除いた残りを調べる。元の本文と数字を見比べるだけだと、
-    「2年→4年」のように本文の別の箇所にある数字への書き換えを見逃す。
-    数値以外の言い換え（漢数字など）は機械的に判定できないため、編集した人間の責任で確認する。
+    「2年→4年」のように本文の別の箇所にある数字への書き換えを見逃す。全角・丸数字などの表記の揺れは
+    NFKC でそろえてから比べる。
+
+    機械的に見つけられるのは、出典・数値・引用文を外した項目への言及まで。数字を使わない新しい主張
+    （「防水対応です」等）や、引用文を残したまま打ち消す文は判定できず、編集した人間の確認に頼る。
     """
-    residual = edit
+    def norm(text: str) -> str:
+        return unicodedata.normalize("NFKC", text)
+
+    residual = norm(edit)
+    removed = [c for c in claims if norm(c["quote"]) not in residual]
     for c in sorted(claims, key=lambda c: -len(c["quote"])):
-        residual = residual.replace(f"{c['quote']}（出典: {c['source_id']}）", "").replace(c["quote"], "")
-    if _CITED.search(residual):
+        quote = norm(c["quote"])
+        residual = residual.replace(norm(f"{c['quote']}（出典: {c['source_id']}）"), "").replace(quote, "")
+    if "出典" in residual:
         return "出典の付いた記述が、検証済みの引用文と一致しない"
     for name in {c["product"] for c in claims if c.get("product")}:  # 製品名に含まれる数字は事実の主張ではない
-        residual = residual.replace(name, "")
+        residual = residual.replace(norm(name), "")
     if re.search(r"\d", residual):
         return "検証済みの事実にない数値が含まれる"
+    for c in removed:  # 引用文を外した項目に触れている＝検証していない内容に書き換えた疑い
+        for word in ATTRIBUTE_KEYWORDS.get(c.get("attribute", ""), ()):
+            if norm(word).lower() in residual.lower():
+                return f"引用文を外した項目（{word}）についての記述が残っている"
     return None
 
 
@@ -78,6 +90,7 @@ class EcosystemSystem:
         self.audit = AuditLog(self.clock, self.ids)
         self.permissions = PermissionChecker(self.audit)
         self.stop = StopController(self.audit)
+        self.brains = dict(brains or {})  # 進化の実験でも同じ頭脳で測るために控える
         self.agents: dict[str, Agent] = {}
 
         # Orchestration
@@ -122,7 +135,7 @@ class EcosystemSystem:
         # エージェント
         ctx = AgentContext(self.clock, self.ids, self.state, self.permissions, self.audit, self.traces, self.bus,
                            rule=self.rules.current)
-        brain = lambda role: (brains or {}).get(role) or RuleBasedBrain(self.reader)  # noqa: E731
+        brain = lambda role: self.brains.get(role) or RuleBasedBrain(self.reader)  # noqa: E731
         research_brain: Brain = brain("research")
         if research_failures:
             research_brain = FlakyBrain(research_brain, research_failures)
@@ -153,6 +166,8 @@ class EcosystemSystem:
         self.listeners: list[Callable[[Message, str | None], None]] = []
         self.questions: dict[str, str] = {}
         self.human_edits: dict[str, int] = {}
+        self._open: set[str] = set()  # まだ終わっていない（かもしれない）タスク
+        self._failures: dict[str, tuple[str, str, bool]] = {}
         self._finished: set[str] = set()
 
     # ------------------------------------------------------------------
@@ -163,6 +178,7 @@ class EcosystemSystem:
         self.supervisor.admit_new_task()
         task_id = self.ids.next("t")
         self.questions[task_id] = body
+        self._open.add(task_id)
         self.bus.publish(Event(
             message_id=self.ids.next("msg"), task_id=task_id, sender="external.mail@1", intent="inquiry_received",
             rationale="顧客メールを受信した（外部入力＝データ）", evidence=(f"mail:{task_id}",),
@@ -172,7 +188,9 @@ class EcosystemSystem:
         return task_id
 
     def run(self) -> int:
-        return self.bus.run_until_idle()
+        steps = self.bus.run_until_idle()
+        self._settle_stalled()
+        return steps
 
     def add_listener(self, fn: Callable[[Message, str | None], None]) -> None:
         self.listeners.append(fn)
@@ -181,6 +199,7 @@ class EcosystemSystem:
     # 観測（State更新・監督者・終端の記録）
     # ------------------------------------------------------------------
     def _on_deliver(self, msg: Message, target: str | None) -> None:
+        self._open.add(msg.task_id)
         self.tasks.observe(msg)
         self.supervisor.observe(msg.envelope())
         rec = self.tasks.get(msg.task_id)
@@ -190,16 +209,51 @@ class EcosystemSystem:
         for fn in self.listeners:
             fn(msg, target)
 
-    def _on_undeliverable(self, msg: Message, reason: str) -> None:
-        """続きを担う者がいなくなったタスクを needs_human にする（止まったまま放置しない）。
+    def _on_undeliverable(self, msg: Message, reason: str, dead_letter: bool) -> None:
+        """失敗を控えておく。1件の失敗でタスクが終わったとは限らない（横から来た要求が拒否されただけの
+        こともある）ので、状態はここでは変えず、処理が出尽くした時点で _settle_stalled が確定する。"""
+        self._open.add(msg.task_id)
+        if msg.intent != "memory_write":  # 記憶の失敗は、タスク本体の結果を変えない（14.3 ステップ10）
+            self._failures[msg.task_id] = (reason, msg.message_id, dead_letter)
 
-        起票は監督者が済ませている。承認待ちが生きているタスクは、別の要求（承認のない送信の試行など）が
-        拒否されただけなので変えない。記憶の失敗は、タスク本体の結果を変えない（14.3 ステップ10）。
+    def _settle_stalled(self) -> None:
+        """キューが空なのに終わっていないタスクを確定する（止まったまま放置しない）。
+
+        待っている相手が人間（承認待ち）ならそのまま。それ以外は、実際に起きたこと（送信済み・却下・
+        期限切れ）があればその状態に、なければ needs_human にする。
         """
-        if msg.intent == "memory_write" or any(r.task_id == msg.task_id for r in self.approvals.pending()):
-            return
-        if self.tasks.hold(msg.task_id, reason, msg.message_id):
-            self._finished.add(msg.task_id)
+        waiting = {r.task_id for r in self.approvals.pending()}
+        for task in sorted(self._open):
+            status = self.tasks.get(task).get("status")
+            if status in TERMINAL_STATUSES | {"sent"}:
+                self._open.discard(task)
+                continue
+            if task in waiting:
+                continue
+            reason, evidence, dead_letter = self._failures.get(task, ("", "", False))
+            req = self.approval_for(task)
+            if req and req.consumed:
+                outcome = "sent"
+            elif req and req.status in (ApprovalStatus.REJECTED, ApprovalStatus.EXPIRED):
+                outcome = f"closed_{req.status.value}"
+            elif not reason and self.stop.is_halted(task):
+                continue  # 停止中。解除されたら次の run() で確定する
+            else:
+                outcome = "needs_human"
+                if not reason:
+                    self.supervisor.on_stalled(task)
+            if outcome == "sent":
+                reason = f"送信は完了したが、後続の処理に失敗した: {reason}"
+            elif outcome != "needs_human" and req:
+                reason, evidence = req.decision_note or outcome, req.approval_id
+            self.tasks.settle(task, outcome, reason or "続きの処理がないまま止まった", evidence or f"task:{task}")
+            self._open.discard(task)
+            if task not in self._finished:
+                self._finished.add(task)
+                if outcome != "needs_human":
+                    self.supervisor.record_task_outcome(True)
+                elif not dead_letter:  # デッドレターは監督者が失敗として計上済み
+                    self.supervisor.record_task_outcome(False)
 
     def _suspend(self, agent_id: str) -> None:
         agent = self.agents.get(agent_id)
@@ -289,6 +343,8 @@ class EcosystemSystem:
                 note: str = "") -> None:
         req = self.approvals.get(approval_id)
         task = req.task_id
+        if self.stop.is_halted(task):  # 送れないまま承認だけが消費されるのを防ぐ。承認依頼は有効なまま残る
+            raise TaskHalted(f"{task} は停止中のため承認できない: {self.stop.reason(task)}")
         draft = self.state.get(f"drafts.{task}")
         if edit is not None and edit != req.content and req.status is ApprovalStatus.PENDING:
             problem = unverified_edit(edit, draft["claims"])
@@ -338,7 +394,7 @@ class EcosystemSystem:
     def task_metrics(self, task_id: str) -> dict[str, Any]:
         tl = self.tasks.timeline.get(task_id, {})
         req = self.approval_for(task_id)
-        start = tl.get("received", 0.0)
+        start = tl.get("received", min(tl.values(), default=0.0))  # 受付前に失敗したタスクは received がない
         ask = tl.get("awaiting_approval")
         end_proc = ask if ask is not None else max(tl.values(), default=start)
         return {

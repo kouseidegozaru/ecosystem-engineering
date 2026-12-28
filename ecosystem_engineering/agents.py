@@ -214,8 +214,8 @@ class ResearchAgent(Agent):
         task = msg.task_id
         allowed = {"official_docs", "release_notes"}
         asked = set(msg.payload.get("sources", allowed))
-        if not asked <= allowed:  # Contract：制約外の情報源は受理しない
-            raise ContractViolation(f"制約外の情報源: {sorted(asked - allowed)}")
+        if not asked or not asked <= allowed:  # Contract：制約外の情報源は受理しない。空を「全部」と解釈しない
+            raise ContractViolation(f"情報源の指定が空か制約外: {sorted(asked - allowed)}")
         self.act("collect_information")
         self.use_tool("doc_search", task)
         res = self.brain.think("investigate", {

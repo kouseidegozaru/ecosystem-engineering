@@ -108,13 +108,18 @@ class WriteRequest:
     request_id: str
     requester: str
     region: str
-    change: Any
+    _change: Any
     expected_version: int | None
     rationale: str
     evidence: tuple[str, ...]
     task_id: str
     status: RequestStatus = RequestStatus.PENDING
     reason: str = ""
+
+    @property
+    def change(self) -> Any:
+        """変更内容の複製。審査の後に中身を差し替えても、書き込まれる値は変わらない。"""
+        return deepcopy(self._change)
 
 
 class SharedState:

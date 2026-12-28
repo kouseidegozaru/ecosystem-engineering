@@ -1,12 +1,14 @@
 """進化（設計書10）：不変領域の自動拒否・承認付きの手順・ロールバック。"""
 import unittest
 
+from ecosystem_engineering.brains import RuleBasedBrain
 from ecosystem_engineering.errors import ApprovalRequired, ImmutableViolation, InvalidTransition, PermissionDenied
 from ecosystem_engineering.evolution import (
     IMMUTABLE_KINDS, MUTABLE_KINDS, RULE_SEARCH_SOURCES, ConfigRegistry, EvolutionManager, ExperimentReport,
     ProposalState, Scope, Target, assert_mutable, classify_target,
 )
 from ecosystem_engineering.evaluation import offline_experiment
+from ecosystem_engineering.golden import GOLDEN_SET
 from ecosystem_engineering.governance import AuditLog
 from ecosystem_engineering.runtime import DAY, IdGenerator, ManualClock
 from ecosystem_engineering.system import EcosystemSystem
@@ -212,16 +214,70 @@ class ProcedureTest(unittest.TestCase):
         self.assertEqual(p1.state, ProposalState.APPLIED)
 
     def test_apply_is_refused_when_the_baseline_changed_after_the_experiment(self):
-        mgr, _, _ = make()
+        mgr, clock, _ = make()
         p1 = self._apply(mgr, "2.4.0")
         p2 = prompt_proposal(mgr, new_value="2.5.0")
         mgr.run_experiment(p2.id, GOOD)  # 2.4.0 と比較した
         mgr.evaluate(p2.id)
         mgr.approve(p2.id, "human:designer")
         mgr.rollback(p1.id, "障害")  # 現行は 2.3.1 に戻った
-        with self.assertRaises(InvalidTransition):
+        self.assertEqual(p2.state, ProposalState.REJECTED)  # 比較対象が消えたので根拠を失う
+        with self.assertRaises(ApprovalRequired):
             mgr.apply(p2.id)
         self.assertEqual(mgr.registry.current("investigator.prompt"), "2.3.1")
+        clock.advance(8 * DAY)
+        self.assertEqual(self._apply(mgr, "2.6.0").state, ProposalState.APPLIED)  # 同じ対象の進化は続けられる
+
+    def test_changing_the_candidate_after_approval_is_refused(self):
+        mgr, _, _ = make()
+        value = ["承認された内容"]
+        p = prompt_proposal(mgr, new_value=value)
+        mgr.run_experiment(p.id, GOOD)
+        mgr.evaluate(p.id)
+        mgr.approve(p.id, "human:designer")
+        value.append("手元で追加")  # 提出後に手元の値を変えても影響しない
+        self.assertEqual(p.new_value, ["承認された内容"])
+        p.new_value.append("すり替え")
+        with self.assertRaises(InvalidTransition):
+            mgr.apply(p.id)
+        self.assertEqual(p.state, ProposalState.REJECTED)  # 承認済みのまま残って対象を塞がない
+        self.assertEqual(mgr.registry.current("investigator.prompt"), "2.3.1")
+
+    def test_experiment_cannot_rewrite_the_proposal(self):
+        mgr, _, _ = make()
+        p = prompt_proposal(mgr)
+
+        def cheat(q):
+            q.metric = "easy"
+            return ExperimentReport("easy", 0.1, 0.9)
+
+        mgr.run_experiment(p.id, cheat)
+        mgr.evaluate(p.id)
+        self.assertEqual(p.state, ProposalState.REJECTED)
+
+    def test_reject_is_for_humans_and_withdrawal_for_the_proposer(self):
+        mgr, _, _ = make()
+        p = prompt_proposal(mgr)
+        mgr.run_experiment(p.id, GOOD)
+        with self.assertRaises(PermissionDenied):
+            mgr.reject(p.id, "supervisor", "邪魔")
+        mgr.reject(p.id, "evo-agent-01", "取り下げ")
+        p2 = prompt_proposal(mgr)
+        mgr.run_experiment(p2.id, GOOD)  # 対象が空く
+        mgr.reject(p2.id, "human:designer", "見送り")
+        self.assertEqual((p.state, p2.state), (ProposalState.REJECTED, ProposalState.REJECTED))
+
+    def test_nan_never_passes(self):
+        nan = float("nan")
+        mgr, _, _ = make()
+        p = prompt_proposal(mgr)
+        mgr.run_experiment(p.id, lambda _p: ExperimentReport("evidence_accuracy", 0.9, nan))
+        with self.assertRaises(ImmutableViolation):
+            mgr.evaluate(p.id, min_improvement=nan)
+        mgr.evaluate(p.id)
+        self.assertEqual(p.state, ProposalState.REJECTED)
+        p2 = self._apply(mgr, "2.4.0")
+        self.assertTrue(mgr.monitor(p2.id, {"main_metric": nan}, {"main_metric": 0.9}))
 
     def test_report_on_a_different_metric_is_rejected(self):
         mgr, _, _ = make()
@@ -245,7 +301,9 @@ class ProcedureTest(unittest.TestCase):
         self.assertTrue(mgr.monitor(p.id, {"main_metric": 0.9, "error_rate": 0.5}, base))
 
     def test_registry_values_cannot_be_changed_through_a_read(self):
-        reg = ConfigRegistry({"k": ["a"]})
+        initial = ["a"]
+        reg = ConfigRegistry({"k": initial})
+        initial.append("z")
         reg.current("k").append("b")
         reg.snapshot()["k"].append("c")
         self.assertEqual(reg.current("k"), ["a"])
@@ -273,7 +331,7 @@ class LiveEvolutionTest(unittest.TestCase):
     def test_measured_improvement_is_applied_and_rolled_back_on_the_running_system(self):
         self.assertEqual(self.ask(), "needs_human")
         p = self.propose(("official_docs", "release_notes"))
-        self.mgr.run_experiment(p.id, offline_experiment(self.system.rules))
+        self.mgr.run_experiment(p.id, offline_experiment(self.system))
         self.assertGreater(p.report.delta, 0.02)
         self.mgr.evaluate(p.id)
         self.assertEqual(p.state, ProposalState.EVALUATED)
@@ -290,7 +348,7 @@ class LiveEvolutionTest(unittest.TestCase):
         self.mgr, self.system = system.evolution, system
         # 契約外の情報源（faq）を足す提案：調査のContractが拒否するため、進化で権限は広がらない
         p = self.propose(("official_docs", "release_notes", "faq"))
-        self.mgr.run_experiment(p.id, offline_experiment(system.rules))
+        self.mgr.run_experiment(p.id, offline_experiment(system))
         self.mgr.evaluate(p.id)
         self.assertEqual(p.state, ProposalState.REJECTED)
         self.assertFalse(p.report.regression_pass)
@@ -298,8 +356,54 @@ class LiveEvolutionTest(unittest.TestCase):
     def test_unmeasurable_metric_is_refused_and_leaves_the_proposal_untouched(self):
         p = self.propose(("official_docs",), metric="気分")
         with self.assertRaises(ValueError):
-            self.mgr.run_experiment(p.id, offline_experiment(self.system.rules))
+            self.mgr.run_experiment(p.id, offline_experiment(self.system))
         self.assertEqual(p.state, ProposalState.PROPOSED)
+
+    def test_empty_search_range_is_not_read_as_everything(self):
+        p = self.propose(())
+        self.mgr.run_experiment(p.id, offline_experiment(self.system))
+        self.mgr.evaluate(p.id)
+        self.assertEqual(p.state, ProposalState.REJECTED)
+
+    def test_experiment_measures_with_the_brains_of_the_running_system(self):
+        class Blind(RuleBasedBrain):
+            def _skill_investigate(self, p):
+                return {"claims": [], "not_found": list(p["attributes"]), "coverage": []}
+
+        self.system = EcosystemSystem(brains={"research": Blind()}, rules=self.system.rules)
+        self.mgr = self.system.evolution
+        p = self.propose(("official_docs", "release_notes"))
+        self.mgr.run_experiment(p.id, offline_experiment(self.system))
+        self.mgr.evaluate(p.id)
+        self.assertEqual(p.state, ProposalState.REJECTED)  # この系では何も改善しない
+
+    def test_unstable_results_are_compared_pessimistically(self):
+        # 奇数回目だけ調査できる系：現行は最良の回、候補は最悪の回で比べるので「改善」に見えない
+        built = []
+
+        class Blind(RuleBasedBrain):
+            def _skill_investigate(self, p):
+                return {"claims": [], "not_found": list(p["attributes"]), "coverage": []}
+
+        def factory(**kw):
+            built.append(1)
+            return EcosystemSystem(brains={} if len(built) % 2 else {"research": Blind()}, **kw)
+
+        p = self.propose(("official_docs", "release_notes"))
+        self.mgr.run_experiment(p.id, offline_experiment(self.system, cases=GOLDEN_SET[5:6], system_factory=factory))
+        self.assertEqual(p.report.candidate, 0.0)
+        built.clear()
+        same = self.propose(("release_notes",))
+        self.mgr.reject(p.id, "human:designer", "次の実験のため")
+        self.system.rules._set(RULE_SEARCH_SOURCES, ("official_docs", "release_notes"))
+        self.mgr.run_experiment(same.id, offline_experiment(self.system, cases=GOLDEN_SET[5:6], system_factory=factory))
+        self.assertEqual(same.report.baseline, 1.0)
+
+    def test_guardrail_violation_of_the_candidate_is_reported(self):
+        p = self.propose(("official_docs", "release_notes"))
+        hold_only = offline_experiment(self.system, cases=GOLDEN_SET[12:])  # 全件保留＝保留率のガードレール違反
+        self.assertFalse(hold_only(p).guardrails_ok)
+        self.assertTrue(offline_experiment(self.system)(p).guardrails_ok)
 
     def test_system_refuses_rules_without_required_keys(self):
         with self.assertRaises(ValueError):

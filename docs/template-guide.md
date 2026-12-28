@@ -72,7 +72,7 @@ mgr = system.evolution
 p = mgr.submit(proposer="evo-agent-01", target=Target("search_params", RULE_SEARCH_SOURCES),
                hypothesis="...", metric="task_success_rate", expected_delta=0.03,
                rollback_plan="前の版へ戻す", new_value=("official_docs",))
-mgr.run_experiment(p.id, offline_experiment(system.rules))  # 現行と候補をゴールデンセットで実測
+mgr.run_experiment(p.id, offline_experiment(system))  # 現行と候補を、稼働中と同じ頭脳でゴールデンセットにかけて実測
 mgr.evaluate(p.id)                                          # 改善不足・回帰・ガードレール違反は却下
 if p.state.value == "evaluated":
     mgr.approve(p.id, "human:designer")                     # 提案者以外の人間だけが承認できる

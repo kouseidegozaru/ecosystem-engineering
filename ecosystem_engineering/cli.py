@@ -132,6 +132,13 @@ def run_eval(as_json: bool, min_accuracy: float | None = None, out=None) -> int:
     return 1 if failures else 0
 
 
+def _ratio(text: str) -> float:
+    value = float(text)
+    if not 0.0 <= value <= 1.0:  # NaN もここで弾く（比較がすべて偽になり、常に合格してしまう）
+        raise argparse.ArgumentTypeError("0〜1で指定する")
+    return value
+
+
 def run_evolution_demo(out=None) -> int:
     """稼働中の1つの系で進化を一巡させる。実験の数値はすべてゴールデンセットでの実測値。"""
     from .errors import ApprovalRequired
@@ -153,7 +160,7 @@ def run_evolution_demo(out=None) -> int:
         p = mgr.submit(proposer="evo-agent-01", target=Target("search_params", RULE_SEARCH_SOURCES),
                        hypothesis=hypothesis, metric="task_success_rate", expected_delta=0.03,
                        rollback_plan=f"{RULE_SEARCH_SOURCES} を前の版へ戻す", new_value=sources)
-        mgr.run_experiment(p.id, offline_experiment(system.rules))
+        mgr.run_experiment(p.id, offline_experiment(system))
         mgr.evaluate(p.id)
         r = p.report
         print(f"  {p.id} 「{hypothesis}」", file=out)
@@ -206,7 +213,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     d.add_argument("--edit", default=None, help="承認時に回答案へ追記する文面（人間の修正）")
     e = sub.add_parser("eval", help="ゴールデンセットでオフライン評価")
     e.add_argument("--json", action="store_true", help="完全なレポートをJSONで出力")
-    e.add_argument("--min-accuracy", type=float, default=None, help="全体の正答率がこの値未満なら終了コード1（0〜1）")
+    e.add_argument("--min-accuracy", type=_ratio, default=None, help="全体の正答率がこの値未満なら終了コード1（0〜1）")
     sub.add_parser("evolution", help="進化のデモ（不変領域の拒否・実測による評価・承認・適用・ロールバック）")
     args = ap.parse_args(argv)
     if args.cmd == "demo":

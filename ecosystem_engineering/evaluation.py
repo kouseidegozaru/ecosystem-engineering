@@ -170,24 +170,28 @@ EXPERIMENT_METRICS: dict[str, Callable[[dict[str, Any]], float | None]] = {
 
 
 def offline_experiment(
-    registry: ConfigRegistry, *, cases: Sequence[GoldenCase] = GOLDEN_SET, runs: int = MIN_EXPERIMENT_RUNS,
-    system_factory: Callable[..., EcosystemSystem] = EcosystemSystem,
+    system: EcosystemSystem, *, cases: Sequence[GoldenCase] = GOLDEN_SET, runs: int = MIN_EXPERIMENT_RUNS,
+    system_factory: Callable[..., EcosystemSystem] | None = None,
 ) -> Callable[[EvolutionProposal], ExperimentReport]:
     """``EvolutionManager.run_experiment`` に渡す実験。現行と候補を隔離した系で実行して比べる。
 
-    稼働中のレジストリは読むだけで変更しない。結果がばらつく頭脳でも甘い判定にならないよう、
+    稼働中の系からはルールの現行値と頭脳（副作用を持たない約束）だけを借り、系そのものは変更しない。
+    系の組み立て方を変えている場合は system_factory（rules と research_failures を受け取る）を渡す。
+    結果がばらつく頭脳でも甘い判定にならないよう、
     現行は最良の回、候補は最悪の回どうしを比較する。
     """
     def measure(rules: dict[str, Any]) -> list[dict[str, Any]]:
         def factory(**kw: Any) -> EcosystemSystem:
-            return system_factory(rules=ConfigRegistry(rules), **kw)
+            if system_factory is not None:
+                return system_factory(rules=ConfigRegistry(rules), **kw)
+            return EcosystemSystem(rules=ConfigRegistry(rules), brains=system.brains, **kw)
         return [Evaluator(cases, factory).run() for _ in range(runs)]
 
     def experiment(p: EvolutionProposal) -> ExperimentReport:
         if p.metric not in EXPERIMENT_METRICS:
             raise ValueError(f"主指標 {p.metric} は測定できない（選択肢: {sorted(EXPERIMENT_METRICS)}）")
         score = lambda rep: EXPERIMENT_METRICS[p.metric](rep["metrics"]) or 0.0  # noqa: E731
-        current = registry.snapshot()
+        current = system.rules.snapshot()
         base, cand = measure(current), measure({**current, p.target.id: p.new_value})
         always = lambda reps: [all(c["correct"] for c in col) for col in zip(*(r["cases"] for r in reps))]  # noqa: E731
         return ExperimentReport(

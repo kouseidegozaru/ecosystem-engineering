@@ -80,6 +80,13 @@ class CliTest(unittest.TestCase):
             code, out = capture(["eval", "--min-accuracy", "0.9"])
         self.assertEqual((code, "下限 0.9 未満" in out), (1, True))
 
+    def test_min_accuracy_must_be_a_ratio(self):
+        import contextlib
+        for bad in ("nan", "1.5", "-0.1"):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as cm:
+                main(["eval", "--min-accuracy", bad])
+            self.assertEqual(cm.exception.code, 2)
+
     def test_demo_refuses_an_edit_with_unverified_numbers(self):
         code, out = capture(["demo", "--approve", "--edit", "\n保証は10年です"])
         self.assertEqual(code, 1)

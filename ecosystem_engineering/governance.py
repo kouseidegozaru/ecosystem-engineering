@@ -98,7 +98,8 @@ class AuditLog:
         inputs_ref: Iterable[str] = (),
         decision_rationale: str = "",
     ) -> AuditEntry:
-        prev = self._entries[-1].hash if self._entries else self.GENESIS
+        # 実際のリストではなく控えに連鎖させる。切り詰めの後に追記されても、欠落が消えないようにする
+        count, prev = self._anchor
         body = {
             "audit_id": self._ids.next("au"),
             "ts": iso(self._clock.now()),
@@ -116,7 +117,7 @@ class AuditLog:
             hash=_digest(prev, body),
         )
         self._entries.append(entry)
-        self._anchor = (len(self._entries), entry.hash)
+        self._anchor = (count + 1, entry.hash)
         return entry
 
     def _matches(self, anchor: tuple[int, str]) -> bool:

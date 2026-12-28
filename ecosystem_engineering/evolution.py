@@ -147,6 +147,7 @@ TRANSITIONS: dict[ProposalState, frozenset[ProposalState]] = {
     _P.ROLLED_BACK: frozenset(),
     _P.REJECTED: frozenset(),
 }
+_IN_PROGRESS = frozenset({_P.EXPERIMENTED, _P.EVALUATED, _P.APPROVED})  # 同時実験の上限に数える状態
 
 
 @dataclass
@@ -181,7 +182,6 @@ class EvolutionProposal:
     scope: ScopeDecision | None = None
     report: ExperimentReport | None = None
     approver: str | None = None
-    base_value: Any = None  # 実験時の現行値。適用時に変わっていれば評価は無効
     applied_index: int | None = None  # レジストリ内の版の位置（ロールバック先の特定用）
     rejection_reason: str = ""
     history: list[tuple[str, str, str]] = field(default_factory=list)  # (state, by, note)
@@ -191,7 +191,7 @@ class ConfigRegistry:
     """ルールレジストリ（rules.* の所有者）。前の版を常に保持し、数手でロールバックできる。"""
 
     def __init__(self, initial: Mapping[str, Any] | None = None) -> None:
-        self._versions: dict[str, list[Any]] = {k: [v] for k, v in (initial or {}).items()}
+        self._versions: dict[str, list[Any]] = {k: [deepcopy(v)] for k, v in (initial or {}).items()}
 
     def current(self, key: str) -> Any:
         return deepcopy(self._versions[key][-1])
@@ -223,13 +223,14 @@ class EvolutionManager:
         self.proposals: dict[str, EvolutionProposal] = {}
         self.notifications: list[str] = []  # 人間への通知（不変領域への提案など）
         self._applied_at: list[float] = []
+        self._tested: dict[str, tuple[Any, Any]] = {}  # 提案ID → 実験した（現行値, 候補値）
 
     # --- 提案 ---------------------------------------------------------------
     def submit(self, *, proposer: str, target: Target, hypothesis: str, metric: str, expected_delta: float,
                rollback_plan: str, new_value: Any, risks: tuple[str, ...] = (),
                evidence: tuple[str, ...] = ()) -> EvolutionProposal:
         p = EvolutionProposal(self._ids.next("ev"), proposer, target, hypothesis, metric, expected_delta,
-                              rollback_plan, new_value, risks, evidence)
+                              rollback_plan, deepcopy(new_value), risks, evidence)
         self.proposals[p.id] = p
         p.scope = classify_target(target)
         self._log(p, "提案を受理")
@@ -271,12 +272,12 @@ class EvolutionManager:
         p = self.proposals[proposal_id]
         if p.state is not ProposalState.PROPOSED:
             raise InvalidTransition("実験できるのは提案直後の状態のみ")
-        active = [q for q in self.proposals.values()
-                  if q.state in (ProposalState.EXPERIMENTED, ProposalState.EVALUATED, ProposalState.APPROVED)]
+        active = [q for q in self.proposals.values() if q.state in _IN_PROGRESS]
         if len(active) >= MAX_PARALLEL_EXPERIMENTS or any(q.target.id == p.target.id for q in active):
             raise InvalidTransition("同時に進行できる実験の上限（系全体3つ・同一領域1つ）")
-        p.base_value = self.registry.current(p.target.id)
-        p.report = experiment(p)
+        tested = (self.registry.current(p.target.id), deepcopy(p.new_value))
+        p.report = experiment(deepcopy(p))  # 実験側から提案（指標・候補値）を書き換えさせない
+        self._tested[p.id] = tested
         self._move(p, ProposalState.EXPERIMENTED, f"実験完了 Δ={p.report.delta:+.3f}", "evaluation_platform")
         return p
 
@@ -284,13 +285,13 @@ class EvolutionManager:
         p = self.proposals[proposal_id]
         if p.state is not ProposalState.EXPERIMENTED or p.report is None:
             raise InvalidTransition("評価できるのは実験済みの提案のみ")
-        if min_improvement < MIN_IMPROVEMENT:  # 評価基準は不変領域（10.1）。厳しくする方向だけ許す
+        if not min_improvement >= MIN_IMPROVEMENT:  # 評価基準は不変領域（10.1）。厳しくする方向だけ許す
             raise ImmutableViolation(f"最小改善幅は {MIN_IMPROVEMENT:+.3f} より緩められない")
         r = p.report
         why = []
         if r.metric != p.metric:
             why.append(f"実験の指標 {r.metric} が、提案時に宣言した主指標 {p.metric} と異なる")
-        if r.delta < min_improvement:
+        if not r.delta >= min_improvement:  # 否定形で書く：測定値がNaNでも合格にしない
             why.append(f"改善幅 {r.delta:+.3f} が最小改善幅 {min_improvement:+.3f} 未満（雑音への過適合を避ける）")
         if not r.regression_pass:
             why.append("回帰ケースに失敗")
@@ -302,6 +303,14 @@ class EvolutionManager:
             self._reject(p, "; ".join(why), by="evaluation_platform")
         else:
             self._move(p, ProposalState.EVALUATED, f"合格 Δ={r.delta:+.3f}", "evaluation_platform")
+        return p
+
+    def reject(self, proposal_id: str, by: str, reason: str) -> EvolutionProposal:
+        """適用前の提案を却下する（人間）、または取り下げる（提案者本人）。"""
+        p = self.proposals[proposal_id]
+        if not is_human(by) and by != p.proposer:
+            raise PermissionDenied("却下できるのは人間、取り下げできるのは提案者本人のみ")
+        self._reject(p, reason or "却下", by)
         return p
 
     # --- 承認 → 適用 → ロールバック -----------------------------------------------------------
@@ -321,8 +330,11 @@ class EvolutionManager:
             self._audit.append(actor="governance.deploy", action="evolution.apply", result="denied",
                                inputs_ref=[p.id], decision_rationale=f"承認なし（状態: {p.state.value}）")
             raise ApprovalRequired(f"{p.id} は承認されていないため適用できない（状態: {p.state.value}）")
-        if self.registry.current(p.target.id) != p.base_value:
-            raise InvalidTransition(f"{p.target.id} が実験時から変わっている。現行版と比較し直すこと")
+        if (self.registry.current(p.target.id), p.new_value) != self._tested[p.id]:
+            # 却下まで進める。承認済みのまま残すと「進行中」に数えられ、同じ対象の進化が止まってしまう
+            reason = f"{p.target.id} の現行値または候補値が実験時から変わっている。新しい提案で比較し直すこと"
+            self._reject(p, reason, by="governance.deploy")
+            raise InvalidTransition(f"{p.id}: {reason}")
         now = self._clock.now()
         self._applied_at = [t for t in self._applied_at if now - t < 7 * DAY]
         if len(self._applied_at) >= MAX_APPLIES_PER_WEEK:
@@ -348,6 +360,9 @@ class EvolutionManager:
         for q in sorted(later, key=lambda q: -(q.applied_index or 0)):
             self._move(q, ProposalState.ROLLED_BACK, f"前提の {p.id} のロールバックに伴う: {reason}", by)
         self._move(p, ProposalState.ROLLED_BACK, reason, by)
+        for q in self.proposals.values():  # 外した版と比べた実験は、もう根拠にならない
+            if q.state in _IN_PROGRESS and q.target.id == p.target.id:
+                self._reject(q, f"比較対象が {p.id} のロールバックで変わった。新しい提案で比較し直すこと", by)
         return p
 
     def monitor(self, proposal_id: str, current: Mapping[str, float], baseline: Mapping[str, float]) -> bool:
@@ -355,7 +370,7 @@ class EvolutionManager:
         reasons = []
         if not current.get("guardrails_ok", True):
             reasons.append("ガードレール超過")
-        if round(current.get("main_metric", 0) - baseline.get("main_metric", 0), 6) <= -0.03:
+        if not round(current.get("main_metric", 0) - baseline.get("main_metric", 0), 6) > -0.03:
             reasons.append("主指標が現行版比で -3pt 以上悪化")
         if baseline.get("p95_time") and current.get("p95_time", 0) > 1.5 * baseline["p95_time"]:
             reasons.append("完了時間のp95が1.5倍超")
