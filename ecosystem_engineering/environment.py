@@ -7,11 +7,14 @@
 * 非所有者は propose_write で「要求」を出し、所有者が受理／却下する（所有者に命令はできない）。
 * 無権限書込みは拒否＋監査記録。1時間内に3回でエージェントを suspended（コールバック）。
 * 更新は単調増加の state_version を進め、履歴は追記型。任意の版を as_of() で再現できる。
+* 値は書込み時も読取り時も複製する。読んだ値を手元で変えても、共有状態・履歴には影響しない
+  （複製しないと、読めるだけの主体が所有権・版・監査を素通りして書き換えられてしまう）。
 """
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from copy import deepcopy
+from dataclasses import dataclass, replace
 from enum import Enum
 from fnmatch import fnmatchcase
 from typing import Any, Callable, Sequence
@@ -148,18 +151,19 @@ class SharedState:
         return self._version
 
     def entry(self, region: str) -> Entry | None:
-        return self._entries.get(region)
+        e = self._entries.get(region)
+        return replace(e, value=deepcopy(e.value)) if e else None
 
     def get(self, region: str, default: Any = None) -> Any:
         e = self._entries.get(region)
-        return e.value if e else default
+        return deepcopy(e.value) if e else default
 
     def regions(self, prefix: str = "") -> list[str]:
         return sorted(r for r in self._entries if r.startswith(prefix))
 
     @property
     def history(self) -> tuple[HistoryRecord, ...]:
-        return tuple(self._history)
+        return tuple(replace(r, value=deepcopy(r.value)) for r in self._history)
 
     def as_of(self, state_version: int) -> dict[str, Any]:
         """履歴から任意の版の状態を再現する（監査・説明可能性）。"""
@@ -167,7 +171,7 @@ class SharedState:
         for rec in self._history:
             if rec.state_version <= state_version:
                 snap[rec.region] = rec.value
-        return snap
+        return deepcopy(snap)
 
     @property
     def violations(self) -> dict[str, list[float]]:
@@ -219,6 +223,7 @@ class SharedState:
             raise VersionConflict(f"{region}: 版不一致。再読込してやり直す")
         self._version += 1
         now = self._clock.now()
+        value = deepcopy(value)  # 書き手が後から手元の値を変えても、記録済みの現実は変わらない
         entry = Entry(region, value, (cur.version if cur else 0) + 1, self._version, actor, now)
         self._entries[region] = entry
         self._history.append(HistoryRecord(self._version, region, value, actor, now))
@@ -227,7 +232,7 @@ class SharedState:
             state_version_seen=self._version, inputs_ref=[region, *evidence],
             decision_rationale=rationale or "書込み",
         )
-        return entry
+        return replace(entry, value=deepcopy(value))
 
     # --- 書込み要求（非所有者の経路） ----------------------------------------------------
     def propose_write(
@@ -248,7 +253,7 @@ class SharedState:
         if len(times) > self.PROPOSAL_REVIEW_LIMIT and key not in self.review_flags:
             self.review_flags.append(key)  # 提案の量産による実質的な書き換えの検知
         req = WriteRequest(
-            self._ids.next("wr"), requester, region, change, expected_version, rationale,
+            self._ids.next("wr"), requester, region, deepcopy(change), expected_version, rationale,
             tuple(evidence), task_id,
         )
         self._requests[req.request_id] = req

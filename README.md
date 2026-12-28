@@ -15,6 +15,7 @@ Standard library only, no LLM or API key required (agent "brains" are pluggable;
 - **監督者は正解を出さない**：振り分け・停止・エスカレーションだけ。内容を見られないようコード構造で制限している（`Envelope` に payload がない）。
 - **失敗の既定は保守的**：不明なら送らない、未検証を検証済みにしない、承認の応答がなければ送らない（期限切れ＝不承認）。
 - **評価は Phase 0 から**：ゴールデンセットで正答率・根拠の正確さ・完了時間・再試行・人間の修正回数を測り、ガードレールで Goodhart 化を牽制する。
+- **止まったままにしない**：配送できない、拒否を受け取る相手がいない、承認が期限切れになったタスクは、必ず終端か「人間待ち」にして起票する。
 - **進化は承認付き**：権限・外部送信の承認・監査・停止条件・評価基準は不変領域。可変領域でも 提案 → 小規模実験 → 評価 → 承認 → 適用 → ロールバック を踏む。
 
 ### ハーネス → ループ → グラフ → エコシステム
@@ -58,8 +59,8 @@ docs/                    設計書とテンプレートガイド
 | `orchestration.py` | Router、Scheduler、Supervisor、ループ検知、サーキットブレーカー、タスク状態 | 4.2, 8, 11 |
 | `memory.py` | エピソード／意味／手続きの3層記憶、忘却、矛盾解決 | 4.3 |
 | `governance.py` | 権限チェック、追記専用の監査ログ（ハッシュ連鎖）、承認ゲート、外部行動ゲート、停止条件 | 4.4, 1.1 |
-| `evaluation.py` / `golden.py` | ゴールデンセット（15件）によるオフライン評価 | 9 |
-| `evolution.py` | 不変／可変の定義、`EvolutionProposal` の状態遷移、ロールバック | 10 |
+| `evaluation.py` / `golden.py` | ゴールデンセット（15件）によるオフライン評価、進化の提案の実測（`offline_experiment`） | 9 |
+| `evolution.py` | 不変／可変の定義、稼働中の系が読むルール、`EvolutionProposal` の状態遷移、ロールバック | 10 |
 | `agents.py` / `brains.py` / `system.py` | 受付・調査・検証・記憶の4体、ルールベースの頭脳、全体の配線 | 14 |
 | `knowledge.py` / `adapters.py` | デモ用のモック文書コーパス、モックメーラー（実送信なし） | 14 |
 | `cli.py` | `demo` / `eval` / `evolution` | 14 |
@@ -82,9 +83,10 @@ python -m ecosystem_engineering demo --reject
 python -m ecosystem_engineering demo --approve --question "AquaPure Miniの対応OSを教えてください。"
 
 # ゴールデンセットでオフライン評価（--json で完全なレポート）
-python -m ecosystem_engineering eval
+# ガードレール違反、または正答率が --min-accuracy 未満なら終了コード1
+python -m ecosystem_engineering eval --min-accuracy 1.0
 
-# 進化の骨格（不変領域の自動拒否・承認・ロールバック）
+# 進化：稼働中の系のルールを、実測 → 承認 → 適用 → ロールバックで変える
 python -m ecosystem_engineering evolution
 ```
 
@@ -96,7 +98,7 @@ python -m ecosystem_engineering evolution
 python -m unittest discover -s tests -v
 ```
 
-失敗系（ループ検知、タイムアウト、冪等性、権限外書き込みの拒否、承認なし外部送信の拒否、不変領域への進化提案の拒否、記憶の期限切れ忘却、痕跡の減衰）を含みます。
+失敗系（ループ検知、タイムアウト、冪等性、権限外書き込みの拒否、承認なし外部送信の拒否、不変領域への進化提案の拒否、記憶の期限切れ忘却、痕跡の減衰）を含みます。同じ検証（テスト・評価・デモ・スターター例）を [CI](.github/workflows/ci.yml) でも実行します。
 
 ## 設計書
 

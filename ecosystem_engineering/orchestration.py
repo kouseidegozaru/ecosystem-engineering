@@ -360,6 +360,14 @@ class Supervisor:
                                {"id": "close", "effect": "タスクを終了する"}),
                       evidence=(message_id,))
 
+    def on_unanswered_reject(self, task_id: str, intent: str, code: str, *, message_id: str) -> None:
+        """拒否を返す相手がいないとき：人間へ上げる。拒否が正しいかは判断しない。"""
+        self.escalate(task_id, "L3", f"{intent} が拒否され、対処する送信者がいない: {code}",
+                      decision_needed=("retry", "close"),
+                      options=({"id": "retry", "effect": "原因を解消して再投入する"},
+                               {"id": "close", "effect": "タスクを終了する"}),
+                      evidence=(message_id,))
+
     def tick(self) -> list[Escalation]:
         """制限時間を超えた未解決の起票を次の段へ上げる。人間が応答しなくても承認扱いにはしない。"""
         now = self._clock.now()
@@ -406,6 +414,18 @@ class TaskStateManager:
     def get(self, task_id: str) -> dict[str, Any]:
         return dict(self._state.get(self.region(task_id), {}))
 
+    def hold(self, task_id: str, reason: str, evidence: str) -> bool:
+        """処理が続けられなくなったタスクを needs_human にする。送信済み・終端のタスクは変えない。"""
+        rec = self.get(task_id)
+        if rec.get("status") in TERMINAL_STATUSES | {"sent"}:
+            return False
+        now = self._clock.now()
+        rec.update(status="needs_human", reason=reason, updated_at=iso(now))
+        self.timeline[task_id].setdefault("needs_human", now)
+        self._state.write(self.OWNER, self.region(task_id), rec, task_id=task_id,
+                          rationale="続行できないため人間の判断を待つ", evidence=(evidence,))
+        return True
+
     def observe(self, msg: Message) -> None:
         status = TASK_STATUS_BY_INTENT.get(msg.intent)
         rec = self.get(msg.task_id)
@@ -414,7 +434,9 @@ class TaskStateManager:
         if status is None and not any(k in msg.payload for k in _MERGE_KEYS):
             return
         now = self._clock.now()
-        if status and rec.get("status") not in TERMINAL_STATUSES:
+        # 送信は取り消せない事実なので、人間待ちの後に再送が成功した場合も必ず記録する
+        resent = status == "sent" and rec.get("status") == "needs_human"
+        if status and (rec.get("status") not in TERMINAL_STATUSES or resent):
             rec["status"] = status
             self.timeline[msg.task_id].setdefault(status, now)
             rec["attempts"] = rec.get("attempts", 0) + (1 if status == "investigating" else 0)

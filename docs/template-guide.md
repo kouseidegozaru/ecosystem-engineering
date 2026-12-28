@@ -19,9 +19,10 @@ gh repo create my-ecosystem --template kouseidegozaru/ecosystem-engineering --pu
 ## 2. まず動かす（インストール不要）
 
 ```bash
-python -m unittest discover -s tests -v          # 163件のテスト
+python -m unittest discover -s tests -v          # テスト
 python -m ecosystem_engineering demo             # 承認待ちで止まるデモ
 python -m ecosystem_engineering demo --approve   # 承認して完了まで
+python -m ecosystem_engineering evolution        # ルールを実測・承認付きで変えるデモ
 python examples/inquiry_reply/main.py --approve  # スターター例
 ```
 
@@ -36,6 +37,7 @@ Python 3.12 以上、標準ライブラリのみ。APIキーも外部サービ�
 - [ ] `LICENSE` の著作権者名を変える
 - [ ] `ecosystem_engineering/knowledge.py` の製品知識を自分のデータに差し替える
 - [ ] ゴールデンセット（`ecosystem_engineering/golden.py`）を自分のタスクの正解付き事例に差し替え、`python -m ecosystem_engineering eval` で測れることを確認する
+- [ ] `.github/workflows/ci.yml` の `--min-accuracy` を、自分のタスクの現在の正答率に合わせる（同梱の題材は決定的なので 1.0）
 - [ ] `ecosystem_engineering/brains.py` の頭脳を自分のLLM／ルールに差し替える（インターフェースは維持する）
 - [ ] 新しいエージェントは1責任で追加し、Contract（責任・入力・出力・禁止事項）を先に書く
 - [ ] 本物の外部送信は `ecosystem_engineering/adapters.py` を承認ゲートの内側で差し替える。承認なしに外部へ出る経路を新しく作らない
@@ -55,6 +57,27 @@ Python 3.12 以上、標準ライブラリのみ。APIキーも外部サービ�
 変えていいのは、プロンプト／頭脳、検索方法、振り分けルール、知識データ、
 エージェントの追加です。変更は 提案 → 小規模実験 → 評価 → 承認 → 適用 → ロールバック
 の手順で入れてください（`ecosystem_engineering/evolution.py`）。
+
+### 進化の対象になるルールを増やす
+
+稼働中の系が読むルールは `evolution.DEFAULT_RULES` にあります（同梱は調査の検索範囲
+`search.sources` のみ）。増やすときは、そこにキーと初期値を足し、エージェント側で
+`self.ctx.rule("キー")` を読みます。固定値のままのコードは、提案を適用しても変わりません。
+
+```python
+from ecosystem_engineering.evaluation import offline_experiment
+from ecosystem_engineering.evolution import RULE_SEARCH_SOURCES, Target
+
+mgr = system.evolution
+p = mgr.submit(proposer="evo-agent-01", target=Target("search_params", RULE_SEARCH_SOURCES),
+               hypothesis="...", metric="task_success_rate", expected_delta=0.03,
+               rollback_plan="前の版へ戻す", new_value=("official_docs",))
+mgr.run_experiment(p.id, offline_experiment(system.rules))  # 現行と候補をゴールデンセットで実測
+mgr.evaluate(p.id)                                          # 改善不足・回帰・ガードレール違反は却下
+if p.state.value == "evaluated":
+    mgr.approve(p.id, "human:designer")                     # 提案者以外の人間だけが承認できる
+    mgr.apply(p.id)                                         # 次のタスクから効く。mgr.rollback(p.id, "理由") で戻る
+```
 
 ## 5. 構成
 

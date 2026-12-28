@@ -5,6 +5,7 @@ from ecosystem_engineering.agent import Lifecycle
 from ecosystem_engineering.brains import RuleBasedBrain
 from ecosystem_engineering.errors import (
     CircuitOpen, EditNeedsReverification, InvalidTransition, OwnershipViolation, PermissionDenied, RoutingError,
+    TransientError,
 )
 from ecosystem_engineering.governance import ApprovalStatus
 from ecosystem_engineering.memory import Layer, MemStatus
@@ -89,6 +90,31 @@ class HappyPathTest(unittest.TestCase):
             s.approve(req.approval_id, edit=req.content + "\n保証は10年に延長されました")
         self.assertEqual(req.status, ApprovalStatus.PENDING)
         self.assertEqual(s.sent_mails(), [])
+
+
+    def test_edit_cannot_alter_a_verified_fact(self):
+        def edit(old, new):
+            s, t = run_to_approval("AquaPure Xの最新版と対応OSと保証期間を教えてください。")
+            req = s.approval_for(t)
+            self.assertIn(old, req.content)
+            with self.assertRaises(EditNeedsReverification, msg=new):
+                s.approve(req.approval_id, edit=req.content.replace(old, new))
+            self.assertEqual(req.status, ApprovalStatus.PENDING)
+            self.assertEqual(s.sent_mails(), [])
+
+        edit("保証期間は2年", "保証期間は4年")  # 「4」は本文の別の箇所（4.2）にもある
+        edit("最新版は4.2", "最新版は2.4")  # 数字の入れ替え
+        edit("LinuxとWindows", "LinuxとmacOS")  # 数字を含まない事実
+        edit("出典: src-x-spec", "出典: src-x-faq-old")  # 出典のすり替え
+
+    def test_edit_may_reword_around_facts_or_drop_a_line(self):
+        s, t = run_to_approval("SolarTab S2の対応OSと保証期間を知りたいです。")
+        req = s.approval_for(t)
+        lines = req.content.splitlines()
+        s.approve(req.approval_id, edit="\n".join(["SolarTab S2についてお答えします。", *lines[1:2], "担当: 窓口"]))
+        s.run()
+        self.assertEqual(len(s.sent_mails()), 1)
+        self.assertEqual(s.task(t)["status"], "completed")
 
 
 class ExternalSendGuardTest(unittest.TestCase):
@@ -245,7 +271,91 @@ class HoldAndFailureTest(unittest.TestCase):
         self.assertEqual(s.sent_mails(), [])
 
 
+class NoStuckTaskTest(unittest.TestCase):
+    """続きを担う者がいなくなったタスクは、必ず終端か needs_human になり、人間に起票される。"""
+
+    def test_late_approval_closes_the_task_as_expired(self):
+        s, t = run_to_approval()
+        s.clock.advance(4 * 3600 + 1)
+        with self.assertRaises(InvalidTransition):
+            s.approve(s.approval_for(t).approval_id)  # 期限切れの判定がこの経路で起きても
+        s.run()
+        self.assertEqual(s.task(t)["status"], "closed_expired")
+        self.assertEqual(s.sent_mails(), [])
+
+    def test_send_refused_for_stale_facts_goes_to_a_human(self):
+        s, t = run_to_approval()
+        region = "facts.f-aquapure-x-version"
+        s.state.write("verification-01", region, {**s.state.get(region), "valid_until": s.clock.now() + 1})
+        s.clock.advance(60)
+        s.approve(s.approval_for(t).approval_id)
+        s.run()
+        self.assertEqual(s.sent_mails(), [])
+        self.assertEqual(s.task(t)["status"], "needs_human")
+        self.assertIn("有効期限", s.task(t)["reason"])
+        self.assertEqual(len(s.supervisor.escalations), 1)
+
+    def test_dead_lettered_task_is_held(self):
+        s, t = run_to_approval(research_failures=99)
+        self.assertEqual(s.task(t)["status"], "needs_human")
+        self.assertEqual(len(s.supervisor.escalations), 1)  # 二重に起票しない
+
+    def test_mail_outage_holds_the_task_and_a_later_resend_is_recorded(self):
+        s, t = run_to_approval()
+        ok = s.gate._executors["send_email"]
+
+        def down(**_kw):
+            raise TransientError("メールサーバー停止")
+
+        s.gate._executors["send_email"] = down
+        req = s.approval_for(t)
+        s.approve(req.approval_id)
+        s.run()
+        self.assertEqual((s.task(t)["status"], s.sent_mails()), ("needs_human", []))
+        self.assertEqual(s.bus.dead_letters[0].reason, "retries_exhausted")
+        s.gate._executors["send_email"] = ok
+        s.bus.publish(s.bus.dead_letters[0].message)  # 復旧後に人間が再投入
+        s.run()
+        self.assertEqual((s.task(t)["status"], len(s.sent_mails())), ("completed", 1))
+
+    def test_rejected_bypass_does_not_disturb_a_live_approval(self):
+        s, t = run_to_approval()
+        s.bus.publish(s.orch_command(t, "send_email", "send_gate", "承認なし", ("x",), f"{t}:bypass", {"body": "x"}))
+        s.run()
+        self.assertEqual(s.task(t)["status"], "awaiting_approval")
+        self.assertTrue(s.supervisor.escalations)  # 重大イベントとして人間へ
+        s.approve(s.approval_for(t).approval_id)
+        s.run()
+        self.assertEqual(s.task(t)["status"], "completed")
+
+    def test_memory_failure_does_not_rewrite_the_fact_that_mail_was_sent(self):
+        s, t = run_to_approval()
+        s.memory_agent.transition(Lifecycle.SUSPENDED, "governance")
+        s.approve(s.approval_for(t).approval_id)
+        s.run()
+        self.assertEqual((s.task(t)["status"], len(s.sent_mails())), ("sent", 1))
+        self.assertTrue(s.supervisor.escalations)
+
+
 class OwnershipInSystemTest(unittest.TestCase):
+    def test_reading_shared_state_does_not_allow_changing_it(self):
+        s, t = run_to_approval()
+        region, version = "facts.f-aquapure-x-version", s.state.version
+        for value in (s.state.get(region), s.state.entry(region).value, s.state.as_of(version)[region],
+                      next(h.value for h in s.state.history if h.region == region)):
+            value["value"] = "9.9"
+            value["sources"].append("src-fake")
+        for value in (s.state.get(region), s.state.as_of(version)[region]):
+            self.assertEqual(value["value"], "4.2")
+            self.assertNotIn("src-fake", value["sources"])
+
+    def test_writer_cannot_change_recorded_state_afterwards(self):
+        s = EcosystemSystem()
+        value = {"items": [1]}
+        s.state.write("human:designer", "facts.f-x", value).value["items"].append(2)
+        value["items"].append(3)
+        self.assertEqual(s.state.get("facts.f-x"), {"items": [1]})
+
     def test_agent_cannot_write_outside_its_region(self):
         s = EcosystemSystem()
         with self.assertRaises(PermissionDenied):  # Capability外

@@ -9,7 +9,7 @@
 from __future__ import annotations
 
 import re
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, Sequence
 
 from .adapters import MockMailer
 from .agent import Agent, AgentContext, Brain, Identity, Lifecycle
@@ -20,9 +20,10 @@ from .agents import (
 from .bus import MessageBus
 from .brains import FlakyBrain, RuleBasedBrain
 from .environment import SharedState
-from .errors import CircuitOpen, EditNeedsReverification, StaleObservation
+from .errors import EditNeedsReverification, StaleObservation
+from .evolution import DEFAULT_RULES, ConfigRegistry, EvolutionManager
 from .governance import (
-    ApprovalGate, AuditLog, ExternalActionGate, PermissionChecker, StopController, is_human,
+    ApprovalGate, ApprovalRequest, ApprovalStatus, AuditLog, ExternalActionGate, PermissionChecker, StopController,
 )
 from .knowledge import SourceReader
 from .memory import MemoryStore
@@ -38,6 +39,26 @@ ORCH_REF = f"{ORCH}@1.0.0"
 APPROVAL_SERVICE = "governance.approval_gate"
 SEND_SERVICE = "governance.send_gate"
 DESIGNER = "human:designer"
+_CITED = re.compile(r"（出典: [^）]*）")
+
+
+def unverified_edit(edit: str, claims: Sequence[Mapping[str, Any]]) -> str | None:
+    """人間の編集が検証済みの事実から外れていれば、その理由を返す（14.3 ステップ9b）。
+
+    検証済みの引用文をそのまま取り除いた残りを調べる。元の本文と数字を見比べるだけだと、
+    「2年→4年」のように本文の別の箇所にある数字への書き換えを見逃す。
+    数値以外の言い換え（漢数字など）は機械的に判定できないため、編集した人間の責任で確認する。
+    """
+    residual = edit
+    for c in sorted(claims, key=lambda c: -len(c["quote"])):
+        residual = residual.replace(f"{c['quote']}（出典: {c['source_id']}）", "").replace(c["quote"], "")
+    if _CITED.search(residual):
+        return "出典の付いた記述が、検証済みの引用文と一致しない"
+    for name in {c["product"] for c in claims if c.get("product")}:  # 製品名に含まれる数字は事実の主張ではない
+        residual = residual.replace(name, "")
+    if re.search(r"\d", residual):
+        return "検証済みの事実にない数値が含まれる"
+    return None
 
 
 class EcosystemSystem:
@@ -50,6 +71,7 @@ class EcosystemSystem:
         step_seconds: float = 1.0,
         max_queue: int = 20,
         max_hops: int = 8,
+        rules: ConfigRegistry | None = None,
     ) -> None:
         self.clock = clock or ManualClock()
         self.ids = IdGenerator()
@@ -83,15 +105,23 @@ class EcosystemSystem:
         self.tasks = TaskStateManager(self.state, self.clock, self.supervisor)
 
         # Governance（承認ゲート・外部行動ゲート）
-        self.approvals = ApprovalGate(self.clock, self.ids, self.audit)
+        self.approvals = ApprovalGate(self.clock, self.ids, self.audit, on_expired=self._on_approval_expired)
         self.mailer = MockMailer()
         self.gate = ExternalActionGate(
             self.approvals, self.audit, {"send_email": self.mailer.send},
             precheck=self._precheck_fresh, on_critical=self.supervisor.report_critical,
         )
 
+        # 進化：ルールの変更は evolution の手順だけが行い、エージェントは現行値を読むだけ
+        self.rules = rules or ConfigRegistry(DEFAULT_RULES)
+        missing = DEFAULT_RULES.keys() - self.rules.snapshot().keys()
+        if missing:
+            raise ValueError(f"rules に必須のルールがない: {sorted(missing)}（DEFAULT_RULES を土台にする）")
+        self.evolution = EvolutionManager(self.clock, self.ids, self.audit, self.rules)
+
         # エージェント
-        ctx = AgentContext(self.clock, self.ids, self.state, self.permissions, self.audit, self.traces, self.bus)
+        ctx = AgentContext(self.clock, self.ids, self.state, self.permissions, self.audit, self.traces, self.bus,
+                           rule=self.rules.current)
         brain = lambda role: (brains or {}).get(role) or RuleBasedBrain(self.reader)  # noqa: E731
         research_brain: Brain = brain("research")
         if research_failures:
@@ -119,6 +149,7 @@ class EcosystemSystem:
             self.bus.register(sid, fn, timeout=30.0)
 
         self.bus.add_observer(self._on_deliver)
+        self.bus.on_undeliverable = self._on_undeliverable
         self.listeners: list[Callable[[Message, str | None], None]] = []
         self.questions: dict[str, str] = {}
         self.human_edits: dict[str, int] = {}
@@ -158,6 +189,17 @@ class EcosystemSystem:
             self.supervisor.record_task_outcome(True)
         for fn in self.listeners:
             fn(msg, target)
+
+    def _on_undeliverable(self, msg: Message, reason: str) -> None:
+        """続きを担う者がいなくなったタスクを needs_human にする（止まったまま放置しない）。
+
+        起票は監督者が済ませている。承認待ちが生きているタスクは、別の要求（承認のない送信の試行など）が
+        拒否されただけなので変えない。記憶の失敗は、タスク本体の結果を変えない（14.3 ステップ10）。
+        """
+        if msg.intent == "memory_write" or any(r.task_id == msg.task_id for r in self.approvals.pending()):
+            return
+        if self.tasks.hold(msg.task_id, reason, msg.message_id):
+            self._finished.add(msg.task_id)
 
     def _suspend(self, agent_id: str) -> None:
         agent = self.agents.get(agent_id)
@@ -246,11 +288,14 @@ class EcosystemSystem:
     def approve(self, approval_id: str, approver: str = "human:reviewer", *, edit: str | None = None,
                 note: str = "") -> None:
         req = self.approvals.get(approval_id)
-        if edit is not None and set(re.findall(r"\d+", edit)) - set(re.findall(r"\d+", req.content)):
-            raise EditNeedsReverification("編集が新たな数値（事実）を含む。検証をやり直してから承認する")
-        self.approvals.approve(approval_id, approver, edited_content=edit, note=note)
         task = req.task_id
-        draft = dict(self.state.get(f"drafts.{task}"))
+        draft = self.state.get(f"drafts.{task}")
+        if edit is not None and edit != req.content and req.status is ApprovalStatus.PENDING:
+            problem = unverified_edit(edit, draft["claims"])
+            if problem:
+                raise EditNeedsReverification(
+                    f"{problem}。引用文はそのまま残すか行ごと削除する。事実を変えるなら検証をやり直す")
+        self.approvals.approve(approval_id, approver, edited_content=edit, note=note)
         if req.edited:
             self.human_edits[task] = self.human_edits.get(task, 0) + 1
             self.state.write(approver, f"drafts.{task}", {**draft, "body": req.content, "edited_by": approver},
@@ -273,12 +318,11 @@ class EcosystemSystem:
 
     def expire_approvals(self) -> list[str]:
         """期限切れの承認依頼を expired（不承認）にし、タスクを閉じる。承認されたとはみなさない。"""
-        out = []
-        for req in self.approvals.expire_overdue():
-            self.bus.publish(self._orch_event(req.task_id, "approval_expired", "承認の応答がなかった（既定は不承認）",
-                                              (req.approval_id,)))
-            out.append(req.approval_id)
-        return out
+        return [req.approval_id for req in self.approvals.expire_overdue()]
+
+    def _on_approval_expired(self, req: ApprovalRequest) -> None:
+        self.bus.publish(self._orch_event(req.task_id, "approval_expired", "承認の応答がなかった（既定は不承認）",
+                                          (req.approval_id,)))
 
     # ------------------------------------------------------------------
     # 参照

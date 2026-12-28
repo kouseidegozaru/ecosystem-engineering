@@ -30,6 +30,23 @@ class AuditTest(unittest.TestCase):
         del self.audit._entries[1]
         self.assertFalse(self.audit.verify())
 
+    def test_truncating_the_tail_is_detected(self):
+        for i in range(3):
+            self.audit.append(actor="a", action=f"act{i}")
+        del self.audit._entries[-1]  # 残りの連鎖は正しいままなので、控えとの照合でしか分からない
+        self.assertFalse(self.audit.verify())
+
+    def test_external_anchor_detects_a_fully_rewritten_log(self):
+        self.audit.append(actor="a", action="real")
+        saved = self.audit.anchor
+        self.audit.append(actor="a", action="later")
+        self.assertTrue(self.audit.verify(saved))  # 正当な追記は問題ない
+        forged = AuditLog(self.clock, IdGenerator())
+        forged.append(actor="a", action="forged")
+        forged.append(actor="a", action="later")
+        self.assertTrue(forged.verify())  # 内部だけでは整合して見える
+        self.assertFalse(forged.verify(saved))
+
     def test_log_is_append_only(self):
         for name in ("update", "delete", "remove", "clear", "pop", "__setitem__"):
             self.assertFalse(hasattr(self.audit, name), name)

@@ -3,11 +3,13 @@ import unittest
 
 from ecosystem_engineering.errors import ApprovalRequired, ImmutableViolation, InvalidTransition, PermissionDenied
 from ecosystem_engineering.evolution import (
-    IMMUTABLE_KINDS, MUTABLE_KINDS, ConfigRegistry, EvolutionManager, ExperimentReport, ProposalState, Scope,
-    Target, assert_mutable, classify_target,
+    IMMUTABLE_KINDS, MUTABLE_KINDS, RULE_SEARCH_SOURCES, ConfigRegistry, EvolutionManager, ExperimentReport,
+    ProposalState, Scope, Target, assert_mutable, classify_target,
 )
+from ecosystem_engineering.evaluation import offline_experiment
 from ecosystem_engineering.governance import AuditLog
 from ecosystem_engineering.runtime import DAY, IdGenerator, ManualClock
+from ecosystem_engineering.system import EcosystemSystem
 
 
 def make():
@@ -186,6 +188,122 @@ class ProcedureTest(unittest.TestCase):
         self.assertTrue(mgr.monitor(p.id, {"main_metric": 0.86, "p95_time": 11.0, "error_rate": 0.01}, base))  # -4pt
         self.assertEqual(p.state, ProposalState.ROLLED_BACK)
         self.assertEqual(mgr.registry.current("investigator.prompt"), "2.3.1")
+
+    def _apply(self, mgr, value):
+        p = prompt_proposal(mgr, new_value=value)
+        mgr.run_experiment(p.id, GOOD)
+        mgr.evaluate(p.id)
+        mgr.approve(p.id, "human:designer")
+        return mgr.apply(p.id)
+
+    def test_rolling_back_an_older_proposal_really_removes_it(self):
+        mgr, _, audit = make()
+        p1, p2 = self._apply(mgr, "2.4.0"), self._apply(mgr, "2.5.0")
+        mgr.rollback(p1.id, "p1に問題")
+        self.assertEqual(mgr.registry.current("investigator.prompt"), "2.3.1")  # p1の版が残らない
+        self.assertEqual((p1.state, p2.state), (ProposalState.ROLLED_BACK, ProposalState.ROLLED_BACK))
+        self.assertTrue(audit.verify())
+
+    def test_rolling_back_the_newest_keeps_older_ones(self):
+        mgr, _, _ = make()
+        p1, p2 = self._apply(mgr, "2.4.0"), self._apply(mgr, "2.5.0")
+        mgr.rollback(p2.id, "p2に問題")
+        self.assertEqual(mgr.registry.current("investigator.prompt"), "2.4.0")
+        self.assertEqual(p1.state, ProposalState.APPLIED)
+
+    def test_apply_is_refused_when_the_baseline_changed_after_the_experiment(self):
+        mgr, _, _ = make()
+        p1 = self._apply(mgr, "2.4.0")
+        p2 = prompt_proposal(mgr, new_value="2.5.0")
+        mgr.run_experiment(p2.id, GOOD)  # 2.4.0 と比較した
+        mgr.evaluate(p2.id)
+        mgr.approve(p2.id, "human:designer")
+        mgr.rollback(p1.id, "障害")  # 現行は 2.3.1 に戻った
+        with self.assertRaises(InvalidTransition):
+            mgr.apply(p2.id)
+        self.assertEqual(mgr.registry.current("investigator.prompt"), "2.3.1")
+
+    def test_report_on_a_different_metric_is_rejected(self):
+        mgr, _, _ = make()
+        p = prompt_proposal(mgr)
+        mgr.run_experiment(p.id, lambda _p: ExperimentReport("都合のよい指標", 0.1, 0.9))
+        mgr.evaluate(p.id)
+        self.assertEqual(p.state, ProposalState.REJECTED)
+
+    def test_evaluation_bar_cannot_be_lowered_by_the_caller(self):
+        mgr, _, _ = make()
+        p = prompt_proposal(mgr)
+        mgr.run_experiment(p.id, lambda _p: ExperimentReport("evidence_accuracy", 0.9, 0.5))
+        with self.assertRaises(ImmutableViolation):
+            mgr.evaluate(p.id, min_improvement=-1.0)
+
+    def test_errors_appearing_from_a_zero_baseline_trigger_rollback(self):
+        mgr, _, _ = make()
+        p = self._apply(mgr, "2.4.0")
+        base = {"main_metric": 0.9, "error_rate": 0.0}
+        self.assertFalse(mgr.monitor(p.id, {"main_metric": 0.9, "error_rate": 0.0}, base))
+        self.assertTrue(mgr.monitor(p.id, {"main_metric": 0.9, "error_rate": 0.5}, base))
+
+    def test_registry_values_cannot_be_changed_through_a_read(self):
+        reg = ConfigRegistry({"k": ["a"]})
+        reg.current("k").append("b")
+        reg.snapshot()["k"].append("c")
+        self.assertEqual(reg.current("k"), ["a"])
+
+
+class LiveEvolutionTest(unittest.TestCase):
+    """進化が稼働中の系の振る舞いを変えること（2.2 条件3）。数値は実測。"""
+
+    Q = "AquaPure Xの保証期間を教えてください。"
+
+    def setUp(self):
+        self.system = EcosystemSystem(rules=ConfigRegistry({RULE_SEARCH_SOURCES: ("release_notes",)}))
+        self.mgr = self.system.evolution
+
+    def ask(self):
+        t = self.system.submit_inquiry(self.Q)
+        self.system.run()
+        return self.system.task(t)["status"]
+
+    def propose(self, sources, metric="task_success_rate"):
+        return self.mgr.submit(proposer="evo-agent-01", target=Target("search_params", RULE_SEARCH_SOURCES),
+                               hypothesis="検索範囲を変える", metric=metric, expected_delta=0.03,
+                               rollback_plan="戻す", new_value=sources)
+
+    def test_measured_improvement_is_applied_and_rolled_back_on_the_running_system(self):
+        self.assertEqual(self.ask(), "needs_human")
+        p = self.propose(("official_docs", "release_notes"))
+        self.mgr.run_experiment(p.id, offline_experiment(self.system.rules))
+        self.assertGreater(p.report.delta, 0.02)
+        self.mgr.evaluate(p.id)
+        self.assertEqual(p.state, ProposalState.EVALUATED)
+        self.assertEqual(self.ask(), "needs_human")  # 実験は稼働中の系に影響しない／承認まで変わらない
+        self.mgr.approve(p.id, "human:designer")
+        self.mgr.apply(p.id)
+        self.assertEqual(self.ask(), "awaiting_approval")
+        self.mgr.rollback(p.id, "戻す")
+        self.assertEqual(self.ask(), "needs_human")
+        self.assertTrue(self.system.audit.verify())
+
+    def test_change_that_breaks_known_cases_is_rejected_by_measurement(self):
+        system = EcosystemSystem()
+        self.mgr, self.system = system.evolution, system
+        # 契約外の情報源（faq）を足す提案：調査のContractが拒否するため、進化で権限は広がらない
+        p = self.propose(("official_docs", "release_notes", "faq"))
+        self.mgr.run_experiment(p.id, offline_experiment(system.rules))
+        self.mgr.evaluate(p.id)
+        self.assertEqual(p.state, ProposalState.REJECTED)
+        self.assertFalse(p.report.regression_pass)
+
+    def test_unmeasurable_metric_is_refused_and_leaves_the_proposal_untouched(self):
+        p = self.propose(("official_docs",), metric="気分")
+        with self.assertRaises(ValueError):
+            self.mgr.run_experiment(p.id, offline_experiment(self.system.rules))
+        self.assertEqual(p.state, ProposalState.PROPOSED)
+
+    def test_system_refuses_rules_without_required_keys(self):
+        with self.assertRaises(ValueError):
+            EcosystemSystem(rules=ConfigRegistry({"other": 1}))
 
 
 if __name__ == "__main__":
