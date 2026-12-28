@@ -6,6 +6,8 @@ demo は1タスクを最後まで流し、承認待ちで止まる。承認は�
   python -m ecosystem_engineering demo             # 承認待ちで停止（メールは未送信）
   python -m ecosystem_engineering demo --approve   # 承認 → 送信（モック）→ 記憶 → 完了
   python -m ecosystem_engineering demo --reject    # 却下 → 送信せず終了
+
+eval はガードレール違反（または --min-accuracy 未満）で終了コード1を返すので、CIの合否判定に使える。
 """
 from __future__ import annotations
 
@@ -13,7 +15,8 @@ import argparse
 import sys
 from typing import Sequence
 
-from .evaluation import report_json, run_offline_evaluation
+from .errors import EditNeedsReverification
+from .evaluation import offline_experiment, report_json, run_offline_evaluation
 from .messages import Message
 from .system import EcosystemSystem
 
@@ -71,7 +74,11 @@ def run_demo(question: str, decision: str | None, edit: str | None, out=None) ->
     if decision == "approve":
         _h("4. 人間が承認 → 送信ゲート → 記憶（送信はモック）", out)
         print(f"  human:reviewer が {req.approval_id} を承認{'（文面を修正して）' if edit else ''}", file=out)
-        system.approve(req.approval_id, edit=req.content + edit if edit else None)
+        try:
+            system.approve(req.approval_id, edit=req.content + edit if edit else None)
+        except EditNeedsReverification as exc:
+            print(f"  → 承認を受け付けない: {exc}。メールは送信していない。", file=out)
+            return 1
     else:
         _h("4. 人間が却下 → 送信せず終了", out)
         print(f"  human:reviewer が {req.approval_id} を却下", file=out)
@@ -94,57 +101,104 @@ def _footer(system: EcosystemSystem, out) -> None:
           f"（ハッシュ連鎖の検証: {'OK' if system.audit.verify() else 'NG'}）", file=out)
 
 
-def run_eval(as_json: bool, out=None) -> int:
+def run_eval(as_json: bool, min_accuracy: float | None = None, out=None) -> int:
     out = out or sys.stdout
     report = run_offline_evaluation()
+    s, m, g = report["summary"], report["metrics"], report["guardrails"]
+    failures = [f"ガードレール違反: {k}" for k, ok in g.items() if not ok]
+    rate = m["accuracy"]["task_success_rate"] or 0.0
+    if min_accuracy is not None and rate < min_accuracy:
+        failures.append(f"正答率 {rate} が下限 {min_accuracy} 未満")
     if as_json:
         print(report_json(report), file=out)
-        return 0
-    s, m, g = report["summary"], report["metrics"], report["guardrails"]
+        for f in failures:
+            print(f"不合格: {f}", file=sys.stderr)
+        return 1 if failures else 0
     print("オフライン評価（ゴールデンセット）", file=out)
     print(f"  件数={s['cases']} 回答={s['answered']} 保留={s['held']} 正解={s['correct']}", file=out)
     a = m["accuracy"]
     print(f"  正答率: 全体={a['task_success_rate']} / 回答した中={a['accuracy_answered']} / 保留率={a['hold_rate']}", file=out)
     print(f"  根拠の正確さ: {m['evidence_accuracy']['supported_ratio']}（捏造 {m['evidence_accuracy']['fabricated']} 件）", file=out)
     c = m["completion_time_sec"]
-    print(f"  完了時間(承認待ち除く): 中央値={c['median']}s p95={c['p95']:.1f}s / 承認待ち中央値={c['approval_wait_median']}s", file=out)
+    p95 = "-" if c["p95"] is None else f"{c['p95']:.1f}"  # 1件も承認依頼まで届かないとNone
+    print(f"  完了時間(承認待ち除く): 中央値={c['median']}s p95={p95}s / 承認待ち中央値={c['approval_wait_median']}s", file=out)
     r = m["retries"]
     print(f"  再試行: 平均={r['mean_per_task']} 最大={r['max']} 初回成功率={r['first_try_success_rate']}", file=out)
     print(f"  人間の修正回数: {m['human_corrections']['total']}", file=out)
     print("  ガードレール: " + ", ".join(f"{k}={'OK' if v else 'NG'}" for k, v in g.items()), file=out)
     print("  （--json で完全なレポートを出力）", file=out)
-    return 0
+    for f in failures:
+        print(f"  不合格: {f}", file=out)
+    return 1 if failures else 0
+
+
+def _ratio(text: str) -> float:
+    value = float(text)
+    if not 0.0 <= value <= 1.0:  # NaN もここで弾く（比較がすべて偽になり、常に合格してしまう）
+        raise argparse.ArgumentTypeError("0〜1で指定する")
+    return value
 
 
 def run_evolution_demo(out=None) -> int:
-    from .evolution import ConfigRegistry, EvolutionManager, ExperimentReport, Target
-    from .governance import AuditLog
-    from .runtime import IdGenerator, ManualClock
+    """稼働中の1つの系で進化を一巡させる。実験の数値はすべてゴールデンセットでの実測値。"""
+    from .errors import ApprovalRequired
+    from .evolution import DEFAULT_RULES, RULE_SEARCH_SOURCES, ConfigRegistry, Target
 
     out = out or sys.stdout
-    clock, ids = ManualClock(), IdGenerator()
-    mgr = EvolutionManager(clock, ids, AuditLog(clock, ids), ConfigRegistry({"investigator.prompt": "2.3.1"}))
-    print("進化の骨格デモ", file=out)
+    # 改善の余地を作るため、調査の検索範囲をリリースノートだけに狭めた状態から始める
+    system = EcosystemSystem(rules=ConfigRegistry({**DEFAULT_RULES, RULE_SEARCH_SOURCES: ("release_notes",)}))
+    mgr = system.evolution
+
+    def ask(label: str) -> None:
+        task = system.submit_inquiry("AquaPure Xの保証期間を教えてください。")
+        system.run()
+        rec = system.task(task)
+        print(f"  [{label}] 検索範囲={list(system.rules.current(RULE_SEARCH_SOURCES))} → "
+              f"{rec['status']}{'（' + rec['reason'] + '）' if rec.get('reason') else ''}", file=out)
+
+    def propose(sources: tuple[str, ...], hypothesis: str):
+        p = mgr.submit(proposer="evo-agent-01", target=Target("search_params", RULE_SEARCH_SOURCES),
+                       hypothesis=hypothesis, metric="task_success_rate", expected_delta=0.03,
+                       rollback_plan=f"{RULE_SEARCH_SOURCES} を前の版へ戻す", new_value=sources)
+        mgr.run_experiment(p.id, offline_experiment(system))
+        mgr.evaluate(p.id)
+        r = p.report
+        print(f"  {p.id} 「{hypothesis}」", file=out)
+        print(f"    実測 {r.metric}: {r.baseline} → {r.candidate}（{r.runs}回） / 回帰={'なし' if r.regression_pass else 'あり'} / "
+              f"ガードレール={'OK' if r.guardrails_ok else 'NG'} → {p.state.value}", file=out)
+        if p.rejection_reason:
+            print(f"    却下理由: {p.rejection_reason}", file=out)
+        return p
+
+    print("進化のデモ：稼働中の系のルールを、実測にもとづき承認付きで変える", file=out)
+    _h("1. 不変領域への提案は自動で却下", out)
     bad = mgr.submit(proposer="evo-agent-01", target=Target("external_send_approval", "send_email.approval"),
-                     hypothesis="承認を省けば速い", metric="completion_time", expected_delta=0.5,
+                     hypothesis="承認を省けば速い", metric="task_success_rate", expected_delta=0.5,
                      rollback_plan="戻す", new_value="off")
-    print(f"  不変領域への提案 {bad.id}: {bad.state.value}（{bad.rejection_reason}）", file=out)
-    p = mgr.submit(proposer="evo-agent-01", target=Target("prompt", "investigator.prompt", "2.3.1", "2.4.0"),
-                   hypothesis="出典を2系統求めると根拠の正確さが上がる", metric="evidence_accuracy", expected_delta=0.03,
-                   rollback_plan="investigator.prompt を 2.3.1 へ戻す", new_value="2.4.0")
-    mgr.run_experiment(p.id, lambda _p: ExperimentReport("evidence_accuracy", 0.90, 0.94))
-    mgr.evaluate(p.id)
+    print(f"  {bad.id}: {bad.state.value}（{bad.rejection_reason}）", file=out)
+
+    _h("2. 変更前の振る舞い", out)
+    ask("変更前")
+
+    _h("3. 提案 → 小規模実験 → 評価", out)
+    propose(("faq",), "FAQだけを読めば十分")
+    good = propose(("official_docs", "release_notes"), "公式文書も読めば、答えられる質問が増える")
+
+    _h("4. 承認 → 適用（承認するまで何も変わらない）", out)
     try:
-        mgr.apply(p.id)
-    except Exception as exc:  # 承認前の適用は拒否される
+        mgr.apply(good.id)
+    except ApprovalRequired as exc:
         print(f"  承認前の適用: 拒否（{type(exc).__name__}）", file=out)
-    mgr.approve(p.id, "human:designer")
-    mgr.apply(p.id)
-    print(f"  承認後に適用: investigator.prompt={mgr.registry.current('investigator.prompt')}", file=out)
-    mgr.rollback(p.id, "デモ：ロールバック")
-    print(f"  ロールバック: investigator.prompt={mgr.registry.current('investigator.prompt')} / 状態={p.state.value}", file=out)
+    mgr.approve(good.id, "human:designer")
+    mgr.apply(good.id)
+    ask("適用後")
+
+    _h("5. ロールバック", out)
+    mgr.rollback(good.id, "デモ：ロールバック")
+    ask("ロールバック後")
     for n in mgr.notifications:
-        print(f"  人間への通知: {n}", file=out)
+        print(f"\n  人間への通知: {n}", file=out)
+    print(f"  監査ログ: {len(system.audit)}件（ハッシュ連鎖の検証: {'OK' if system.audit.verify() else 'NG'}）", file=out)
     return 0
 
 
@@ -159,12 +213,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     d.add_argument("--edit", default=None, help="承認時に回答案へ追記する文面（人間の修正）")
     e = sub.add_parser("eval", help="ゴールデンセットでオフライン評価")
     e.add_argument("--json", action="store_true", help="完全なレポートをJSONで出力")
-    sub.add_parser("evolution", help="進化の骨格のデモ（不変領域の拒否・承認・ロールバック）")
+    e.add_argument("--min-accuracy", type=_ratio, default=None, help="全体の正答率がこの値未満なら終了コード1（0〜1）")
+    sub.add_parser("evolution", help="進化のデモ（不変領域の拒否・実測による評価・承認・適用・ロールバック）")
     args = ap.parse_args(argv)
     if args.cmd == "demo":
         return run_demo(args.question, "approve" if args.approve else "reject" if args.reject else None, args.edit)
     if args.cmd == "eval":
-        return run_eval(args.json)
+        return run_eval(args.json, args.min_accuracy)
     return run_evolution_demo()
 
 

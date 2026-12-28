@@ -124,6 +124,18 @@ class OwnershipTest(unittest.TestCase):
         self.assertEqual(req.status, RequestStatus.ACCEPTED)
         self.assertEqual(self.state.get("facts.f-1"), {"value": "4.2"})
 
+    def test_request_content_cannot_be_swapped_after_review(self):
+        value = {"v": 1}
+        req = self.state.propose_write("reception-01", "facts.f-9", value, expected_version=0,
+                                       rationale="r", evidence=("e",))
+        value["v"] = 2
+        req.change["v"] = 3
+        self.state.pending_requests()[0].change["v"] = 4
+        with self.assertRaises(AttributeError):
+            req.region = "facts.f-other"
+        self.state.process_request(req.request_id, "verification-01")
+        self.assertEqual(self.state.get("facts.f-9"), {"v": 1})
+
     def test_owner_may_reject_and_requester_cannot_command_owner(self):
         req = self.state.propose_write("reception-01", "facts.f-1", {"v": 1}, expected_version=0,
                                        rationale="r", evidence=("e",))

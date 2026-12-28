@@ -60,7 +60,12 @@ def _digest(prev_hash: str, body: Mapping[str, Any]) -> str:
 
 
 class AuditLog:
-    """追記専用の監査ログ。更新・削除のAPIを持たない。改ざんは verify() で検知する。"""
+    """追記専用の監査ログ。更新・削除のAPIを持たない。改ざんは verify() で検知する。
+
+    ハッシュ連鎖だけでは「末尾をまとめて消す」改ざんが見えない（残りの連鎖は正しいため）。
+    件数と先頭ハッシュの控え（anchor）を連鎖とは別に持ち、照合する。控えを系の外に保存しておけば、
+    内部の控えごと書き換えられた場合も ``verify(anchor)`` で検知できる。
+    """
 
     GENESIS = "0" * 64
 
@@ -68,6 +73,12 @@ class AuditLog:
         self._clock = clock
         self._ids = ids
         self._entries: list[AuditEntry] = []
+        self._anchor: tuple[int, str] = (0, self.GENESIS)
+
+    @property
+    def anchor(self) -> tuple[int, str]:
+        """現時点の控え（件数, 最新のハッシュ）。系の外に保存し、後で verify() に渡す。"""
+        return self._anchor
 
     @property
     def entries(self) -> tuple[AuditEntry, ...]:
@@ -87,7 +98,8 @@ class AuditLog:
         inputs_ref: Iterable[str] = (),
         decision_rationale: str = "",
     ) -> AuditEntry:
-        prev = self._entries[-1].hash if self._entries else self.GENESIS
+        # 実際のリストではなく控えに連鎖させる。切り詰めの後に追記されても、欠落が消えないようにする
+        count, prev = self._anchor
         body = {
             "audit_id": self._ids.next("au"),
             "ts": iso(self._clock.now()),
@@ -105,10 +117,24 @@ class AuditLog:
             hash=_digest(prev, body),
         )
         self._entries.append(entry)
+        self._anchor = (count + 1, entry.hash)
         return entry
 
-    def verify(self) -> bool:
-        """ハッシュ連鎖を検証する。改ざん・欠落があれば False。"""
+    def _matches(self, anchor: tuple[int, str]) -> bool:
+        count, head = anchor
+        if count == 0:
+            return head == self.GENESIS
+        return count <= len(self._entries) and self._entries[count - 1].hash == head
+
+    def verify(self, anchor: tuple[int, str] | None = None) -> bool:
+        """ハッシュ連鎖を検証する。改ざん・欠落（末尾の切り詰めを含む）があれば False。
+
+        anchor に過去の控えを渡すと、その時点までの記録が今も残っていることも確かめる。
+        """
+        if len(self._entries) != self._anchor[0] or not self._matches(self._anchor):
+            return False
+        if anchor is not None and not self._matches(anchor):
+            return False
         prev = self.GENESIS
         for e in self._entries:
             body = {
@@ -292,10 +318,12 @@ class ApprovalGate:
       承認後に別の内容を送ることはできない。承認は1回の実行で消費される。
     """
 
-    def __init__(self, clock: Clock, ids: IdGenerator, audit: AuditLog) -> None:
+    def __init__(self, clock: Clock, ids: IdGenerator, audit: AuditLog,
+                 on_expired: Callable[[ApprovalRequest], None] | None = None) -> None:
         self._clock = clock
         self._ids = ids
         self._audit = audit
+        self._on_expired = on_expired  # どの経路で期限切れになっても必ず1回呼ぶ
         self._requests: dict[str, ApprovalRequest] = {}
 
     # --- 起票 ---------------------------------------------------------
@@ -400,6 +428,9 @@ class ApprovalGate:
                     inputs_ref=[req.approval_id], decision_rationale=req.decision_note,
                 )
                 expired.append(req)
+        if self._on_expired:
+            for req in expired:
+                self._on_expired(req)
         return expired
 
     # --- 実行前の照合 ---------------------------------------------------

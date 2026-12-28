@@ -9,6 +9,8 @@
 * 正しい答え＋誤った根拠は失敗として数える。捏造根拠は0件がガードレール。
 * 完了時間は承認待ち時間を除いて集計し、承認待ちは別指標。中央値とp95。
 * 初回成功率を併記（再試行で隠れる不安定さを見る）。
+
+進化の小規模実験（10.2）は ``offline_experiment`` が、現行ルールと候補ルールの両方をこの評価にかけて実測する。
 """
 from __future__ import annotations
 
@@ -18,6 +20,7 @@ import re
 import statistics
 from typing import Any, Callable, Sequence
 
+from .evolution import MIN_EXPERIMENT_RUNS, ConfigRegistry, EvolutionProposal, ExperimentReport
 from .golden import GOLDEN_SET, GoldenCase
 from .knowledge import SourceReader
 from .system import EcosystemSystem
@@ -155,6 +158,49 @@ class Evaluator:
 
 def run_offline_evaluation(cases: Sequence[GoldenCase] = GOLDEN_SET, **kw: Any) -> dict[str, Any]:
     return Evaluator(cases, **kw).run()
+
+
+# 進化の主指標にできるもの（すべて「大きいほど良い」0〜1の値）
+EXPERIMENT_METRICS: dict[str, Callable[[dict[str, Any]], float | None]] = {
+    "task_success_rate": lambda m: m["accuracy"]["task_success_rate"],
+    "accuracy_answered": lambda m: m["accuracy"]["accuracy_answered"],
+    "evidence_accuracy": lambda m: m["evidence_accuracy"]["supported_ratio"],
+    "first_try_success_rate": lambda m: m["retries"]["first_try_success_rate"],
+}
+
+
+def offline_experiment(
+    system: EcosystemSystem, *, cases: Sequence[GoldenCase] = GOLDEN_SET, runs: int = MIN_EXPERIMENT_RUNS,
+    system_factory: Callable[..., EcosystemSystem] | None = None,
+) -> Callable[[EvolutionProposal], ExperimentReport]:
+    """``EvolutionManager.run_experiment`` に渡す実験。現行と候補を隔離した系で実行して比べる。
+
+    稼働中の系からはルールの現行値と頭脳（副作用を持たない約束）だけを借り、系そのものは変更しない。
+    系の組み立て方を変えている場合は system_factory（rules と research_failures を受け取る）を渡す。
+    結果がばらつく頭脳でも甘い判定にならないよう、
+    現行は最良の回、候補は最悪の回どうしを比較する。
+    """
+    def measure(rules: dict[str, Any]) -> list[dict[str, Any]]:
+        def factory(**kw: Any) -> EcosystemSystem:
+            if system_factory is not None:
+                return system_factory(rules=ConfigRegistry(rules), **kw)
+            return EcosystemSystem(rules=ConfigRegistry(rules), brains=system.brains, **kw)
+        return [Evaluator(cases, factory).run() for _ in range(runs)]
+
+    def experiment(p: EvolutionProposal) -> ExperimentReport:
+        if p.metric not in EXPERIMENT_METRICS:
+            raise ValueError(f"主指標 {p.metric} は測定できない（選択肢: {sorted(EXPERIMENT_METRICS)}）")
+        score = lambda rep: EXPERIMENT_METRICS[p.metric](rep["metrics"]) or 0.0  # noqa: E731
+        current = system.rules.snapshot()
+        base, cand = measure(current), measure({**current, p.target.id: p.new_value})
+        always = lambda reps: [all(c["correct"] for c in col) for col in zip(*(r["cases"] for r in reps))]  # noqa: E731
+        return ExperimentReport(
+            metric=p.metric, baseline=max(map(score, base)), candidate=min(map(score, cand)),
+            regression_pass=all(c or not b for b, c in zip(always(base), always(cand))),
+            guardrails_ok=all(r["summary"]["all_guardrails_ok"] for r in cand), runs=runs,
+        )
+
+    return experiment
 
 
 def report_json(report: dict[str, Any]) -> str:

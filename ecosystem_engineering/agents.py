@@ -12,6 +12,7 @@ from typing import Any, Sequence
 
 from .agent import Agent, AgentContext, Brain, Capability, Contract, Identity
 from .errors import ContractViolation, MemoryRejected
+from .evolution import DEFAULT_RULES, RULE_SEARCH_SOURCES
 from .memory import VERIFY_OTHER_AGENT, Layer, MemoryStore
 from .messages import Message, Query
 from .stigmergy import TraceKind
@@ -108,13 +109,15 @@ class ReceptionAgent(Agent):
     def _investigate(self, cause: Message, ctx: dict[str, Any], attempt: int, extra=()) -> Message:
         self.act("request_investigation")
         task = cause.task_id
+        # 検索範囲は可変領域のルール（10.1）。承認付きの進化で変わる。調査側のContractの外へは広げられない
+        rule = self.ctx.rule or DEFAULT_RULES.__getitem__
         return self.command(
             cause, task_id=task, intent="investigate", recipient=ROLE_INVESTIGATOR,
             rationale=f"{ctx['product']} の {','.join(ctx['attributes'])} に回答するため、出典付きの調査が必要",
             evidence=(cause.message_id, *extra), idempotency_key=f"{task}:investigate:attempt{attempt}",
             deadline_sec=300.0, reset_hop=attempt > 1,
             payload={"product": ctx["product"], "attributes": ctx["attributes"], "attempt": attempt,
-                     "sources": ["official_docs", "release_notes"]},
+                     "sources": list(rule(RULE_SEARCH_SOURCES))},
         )
 
     def _on_not_found(self, msg: Message) -> list[Message]:
@@ -211,8 +214,8 @@ class ResearchAgent(Agent):
         task = msg.task_id
         allowed = {"official_docs", "release_notes"}
         asked = set(msg.payload.get("sources", allowed))
-        if not asked <= allowed:  # Contract：制約外の情報源は受理しない
-            raise ContractViolation(f"制約外の情報源: {sorted(asked - allowed)}")
+        if not asked or not asked <= allowed:  # Contract：制約外の情報源は受理しない。空を「全部」と解釈しない
+            raise ContractViolation(f"情報源の指定が空か制約外: {sorted(asked - allowed)}")
         self.act("collect_information")
         self.use_tool("doc_search", task)
         res = self.brain.think("investigate", {

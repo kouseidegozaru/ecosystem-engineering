@@ -54,9 +54,44 @@ class CliTest(unittest.TestCase):
         self.assertEqual((code, "正答率" in out), (0, True))
         code, out = capture(["eval", "--json"])
         self.assertIn('"schema": "evaluation_report_v1"', out)
+        self.assertEqual(code, 0)
+        self.assertEqual(capture(["eval", "--min-accuracy", "1.0"])[0], 0)
         code, out = capture(["evolution"])
         self.assertIn("rejected", out)
         self.assertIn("ApprovalRequired", out)
+
+        self.assertIn("[適用後]", out)
+
+    def test_eval_fails_the_build_when_the_system_is_broken(self):
+        from unittest import mock
+
+        from ecosystem_engineering import cli
+        from ecosystem_engineering.evaluation import run_offline_evaluation
+        from ecosystem_engineering.golden import GOLDEN_SET
+        broken = run_offline_evaluation(GOLDEN_SET[12:])  # 保留しか起きない＝承認依頼まで1件も届かない
+        with mock.patch.object(cli, "run_offline_evaluation", return_value=broken):
+            code, out = capture(["eval"])
+        self.assertEqual(code, 1)
+        self.assertIn("ガードレール違反: hold_rate_within_limit", out)
+        low = run_offline_evaluation(GOLDEN_SET)
+        low["metrics"]["accuracy"]["task_success_rate"] = 0.8
+        with mock.patch.object(cli, "run_offline_evaluation", return_value=low):
+            self.assertEqual(capture(["eval"])[0], 0)
+            code, out = capture(["eval", "--min-accuracy", "0.9"])
+        self.assertEqual((code, "下限 0.9 未満" in out), (1, True))
+
+    def test_min_accuracy_must_be_a_ratio(self):
+        import contextlib
+        for bad in ("nan", "1.5", "-0.1"):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as cm:
+                main(["eval", "--min-accuracy", bad])
+            self.assertEqual(cm.exception.code, 2)
+
+    def test_demo_refuses_an_edit_with_unverified_numbers(self):
+        code, out = capture(["demo", "--approve", "--edit", "\n保証は10年です"])
+        self.assertEqual(code, 1)
+        self.assertIn("承認を受け付けない", out)
+        self.assertNotIn("モック送信]", out)
 
     def test_module_entrypoint_runs_as_subprocess(self):
         for args in (["demo"], ["demo", "--approve"]):

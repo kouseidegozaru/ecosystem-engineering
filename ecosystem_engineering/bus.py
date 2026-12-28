@@ -9,6 +9,7 @@
 * 再試行：一時的エラーのみ最大3回（指数バックオフ 2→4→8秒、ジッタ±25%）。論理的エラーは0回。
   タスクあたりの総再試行は10回まで。尽きたらデッドレター（理由・試行履歴つき）。
 * 上限（hop・往復・停止）はバス側が外側から強制する。エージェントの自制には頼らない。
+* デッドレターと「返す相手のいない拒否」は on_undeliverable で通知する。失敗を黙って捨てない。
 """
 from __future__ import annotations
 
@@ -87,6 +88,7 @@ class MessageBus:
         self._handlers: dict[str, Handler] = {}
         self._timeouts: dict[str, float] = {}
         self._query_handlers: dict[str, Callable[[Query], dict[str, Any]]] = {}
+        self.on_undeliverable: Callable[[Message, str, bool], None] | None = None  # (msg, 理由, デッドレターか)
         self._observers: list[Callable[[Message, str | None], None]] = []
         self._results: dict[str, _Stored] = {}
         self._admitted: set[str] = set()
@@ -260,6 +262,10 @@ class MessageBus:
                 state_version=msg.state_version, created_at=self.clock.now(),
                 payload={"reason_code": code, "retryable": retryable, "rejected_intent": msg.intent},
             ))
+        else:  # 拒否を受け取って対処する送信者がいない（オーケストレータ・外部入力など）：人間へ
+            if self.supervisor:
+                self.supervisor.on_unanswered_reject(msg.task_id, msg.intent, code, message_id=msg.message_id)
+            self._notify_undeliverable(msg, f"{msg.intent} が拒否された: {exc}", False)
 
     def _dead_letter(self, item: QueueItem, reason: str) -> None:
         msg = item.msg
@@ -268,6 +274,11 @@ class MessageBus:
                           inputs_ref=[msg.message_id], decision_rationale=reason)
         if self.supervisor:
             self.supervisor.on_dead_letter(msg.task_id, reason, message_id=msg.message_id)
+        self._notify_undeliverable(msg, f"{msg.intent} がデッドレター化: {reason}", True)
+
+    def _notify_undeliverable(self, msg: Message, reason: str, dead_letter: bool) -> None:
+        if self.on_undeliverable:
+            self.on_undeliverable(msg, reason, dead_letter)
 
     def _purge_results(self, now: float) -> None:
         for k in [k for k, v in self._results.items() if now - v.at > IDEMPOTENCY_RETENTION_SEC]:

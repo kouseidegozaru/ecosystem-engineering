@@ -360,6 +360,21 @@ class Supervisor:
                                {"id": "close", "effect": "タスクを終了する"}),
                       evidence=(message_id,))
 
+    def on_unanswered_reject(self, task_id: str, intent: str, code: str, *, message_id: str) -> None:
+        """拒否を返す相手がいないとき：人間へ上げる。拒否が正しいかは判断しない。"""
+        self.escalate(task_id, "L3", f"{intent} が拒否され、対処する送信者がいない: {code}",
+                      decision_needed=("retry", "close"),
+                      options=({"id": "retry", "effect": "原因を解消して再投入する"},
+                               {"id": "close", "effect": "タスクを終了する"}),
+                      evidence=(message_id,))
+
+    def on_stalled(self, task_id: str) -> None:
+        """失敗の報告もないまま続きが途絶えたとき（停止中にメッセージが捨てられた等）：人間へ上げる。"""
+        self.escalate(task_id, "L3", "続きの処理がないままタスクが止まった", decision_needed=("retry", "close"),
+                      options=({"id": "retry", "effect": "問い合わせを再投入する"},
+                               {"id": "close", "effect": "タスクを終了する"}),
+                      evidence=(f"task:{task_id}",))
+
     def tick(self) -> list[Escalation]:
         """制限時間を超えた未解決の起票を次の段へ上げる。人間が応答しなくても承認扱いにはしない。"""
         now = self._clock.now()
@@ -386,6 +401,7 @@ TASK_STATUS_BY_INTENT = {
     "task_needs_human": "needs_human",
 }
 TERMINAL_STATUSES = frozenset({"completed", "closed_rejected", "closed_expired", "needs_human"})
+AFTER_NEEDS_HUMAN = frozenset({"awaiting_approval", "sent"})
 _MERGE_KEYS = ("verification_id", "fact_ids", "draft_ref", "approval_id")
 
 
@@ -406,6 +422,24 @@ class TaskStateManager:
     def get(self, task_id: str) -> dict[str, Any]:
         return dict(self._state.get(self.region(task_id), {}))
 
+    def settle(self, task_id: str, status: str, reason: str, evidence: str) -> None:
+        """続きの処理がないタスクの状態を確定する（メッセージを介さず所有者が直接書く）。"""
+        rec, now = self.get(task_id), self._clock.now()
+        rec.update(status=status, reason=reason, updated_at=iso(now))
+        self.timeline[task_id].setdefault(status, now)
+        self._state.write(self.OWNER, self.region(task_id), rec, task_id=task_id,
+                          rationale="続きの処理がないタスクの状態を確定", evidence=(evidence,))
+
+    @staticmethod
+    def _may_move(cur: str | None, to: str) -> bool:
+        if cur == "needs_human":  # 人間の判断待ちの後でも、承認依頼と送信は実際に起きた事実なので記録する
+            return to in AFTER_NEEDS_HUMAN
+        if cur == "awaiting_approval" and to == "needs_human":
+            return False  # 既に人間の判断待ち。別の要求が拒否されても、生きている承認依頼を隠さない
+        if cur == "sent":
+            return to == "completed"  # 送信は取り消せない事実。後から来た拒否で「未送信」に見せない
+        return cur not in TERMINAL_STATUSES
+
     def observe(self, msg: Message) -> None:
         status = TASK_STATUS_BY_INTENT.get(msg.intent)
         rec = self.get(msg.task_id)
@@ -414,14 +448,16 @@ class TaskStateManager:
         if status is None and not any(k in msg.payload for k in _MERGE_KEYS):
             return
         now = self._clock.now()
-        if status and rec.get("status") not in TERMINAL_STATUSES:
+        if status and self._may_move(rec.get("status"), status):
+            if rec.get("status") == "needs_human":
+                rec.pop("reason", None)
             rec["status"] = status
             self.timeline[msg.task_id].setdefault(status, now)
             rec["attempts"] = rec.get("attempts", 0) + (1 if status == "investigating" else 0)
         for k in _MERGE_KEYS:
             if k in msg.payload:
                 rec[k] = msg.payload[k]
-        if status in ("needs_human", "closed_rejected") and "reason" in msg.payload:
+        if status in ("needs_human", "closed_rejected") and rec.get("status") == status and "reason" in msg.payload:
             rec["reason"] = msg.payload["reason"]
         rec["updated_at"] = iso(now)
         entry = self._state.entry(self.region(msg.task_id))

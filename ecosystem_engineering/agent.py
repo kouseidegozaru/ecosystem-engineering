@@ -11,7 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from enum import Enum
 from fnmatch import fnmatchcase
-from typing import TYPE_CHECKING, Any, Mapping, Protocol, Sequence, runtime_checkable
+from typing import TYPE_CHECKING, Any, Callable, Mapping, Protocol, Sequence, runtime_checkable
 
 from .errors import (
     BudgetExceeded,
@@ -173,6 +173,7 @@ class AgentContext:
     audit: "AuditLog"
     traces: "TraceManager"
     bus: Any = None  # MessageBus（後から注入）。Queryの発行に使う
+    rule: "Callable[[str], Any] | None" = None  # ルールレジストリの現行値の読み取り（変更はできない）
 
 
 class Agent:
